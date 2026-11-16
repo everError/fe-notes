@@ -77,7 +77,11 @@
 								: 'bg-surface-2'}"
 						>
 							<p class="text-[13.5px] font-bold {i === 0 ? 'text-brand' : ''}">
-								{monthName(t.month)} 결제{i === 0 ? ' · 다음 결제' : ''}
+								{monthName(t.month)} 결제{t.items.some((it) => it.overdue)
+									? ' · 결제일 지남'
+									: i === 0
+										? ' · 다음 결제'
+										: ''}
 							</p>
 							<p class="tnum font-num text-[16px] font-semibold">{num(t.total)}원</p>
 						</div>
@@ -87,6 +91,7 @@
 									<span class="min-w-0 truncate">
 										<span class="font-semibold">{it.name}</span>
 										<span class="text-mute">{it.payDay ? ` · ${it.payDay}일` : ''}</span>
+										{#if it.overdue}<span class="pill ml-1 bg-danger text-white">지남</span>{/if}
 									</span>
 									<span class="tnum font-num font-semibold">{num(it.amount)}원</span>
 								</li>
@@ -118,7 +123,7 @@
 		<h2 class="card-title px-1">카드별 현황</h2>
 		{#if data.cards.length === 0}
 			<p class="card p-6 text-center text-[13px] text-mute">
-				관리 화면에서 카드를 등록하면 여기서 볼 수 있어요.
+				설정에서 카드를 등록하면 여기서 볼 수 있어요.
 			</p>
 		{:else}
 			<div class="grid gap-3 lg:grid-cols-2">

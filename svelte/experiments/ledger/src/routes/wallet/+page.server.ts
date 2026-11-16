@@ -5,7 +5,7 @@ import { ledgerActions, loadMonth } from '#lib/server/ledgerActions';
 export const load: PageServerLoad = async ({ url, parent }) => {
 	await db.ensureSeeded();
 	const { month } = await parent();
-	return loadMonth(month, url);
+	return { ...loadMonth(month, url), cardBooks: db.getCardBooks() };
 };
 
 export const actions: Actions = ledgerActions;

@@ -4,6 +4,7 @@
 	import BalanceChart from '#lib/components/BalanceChart.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import SaveProgress from '#lib/components/SaveProgress.svelte';
+	import LineChart from '#lib/components/LineChart.svelte';
 	import { compact, cycleText, md, monthsBetween, num, signed } from '#lib/format';
 
 	let { data }: PageProps = $props();
@@ -74,6 +75,12 @@
 	const methodTotal = $derived(data.byMethod.reduce((s, m) => s + m.amount, 0));
 	const unassigned = $derived(Math.max(0, data.spendTotal - methodTotal));
 
+	/** 기록이 시작되기 전 빈 달은 빼고 보여 준다(최소 3개월) */
+	const trendRows = $derived.by(() => {
+		const first = data.trend.findIndex((t) => t.income || t.spend || t.save || t.cardPaid);
+		const start = first < 0 ? data.trend.length - 3 : Math.min(first, data.trend.length - 3);
+		return data.trend.slice(Math.max(0, start));
+	});
 	const trendMax = $derived(Math.max(1, ...data.trend.map((t) => t.spend)));
 	const trendAvg = $derived.by(() => {
 		const withSpend = data.trend.filter((t) => t.spend > 0);
@@ -82,12 +89,50 @@
 	const catMax = $derived(Math.max(1, ...data.catYear.rows.flatMap((r) => r.months)));
 
 	const natureTotal = $derived(data.byNature.consume + data.byNature.bill);
-	const natureRows = $derived(
-		[
-			{ key: 'consume', label: '소비', amount: data.byNature.consume, bar: 'bg-brand' },
-			{ key: 'bill', label: '공과금', amount: data.byNature.bill, bar: 'bg-ink/70' }
-		] as const
+	/* 차트 색 — 검증한 범주 팔레트를 고정 순서로(파랑·주황·청록·노랑…) */
+	const SERIES_COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#6250d6', '#e34948'];
+	const NATURE_COLOR = { consume: SERIES_COLORS[0], bill: SERIES_COLORS[1] } as const;
+	const signedCompact = (n: number) => (n > 0 ? `+${compact(n)}` : n < 0 ? `-${compact(-n)}` : '0');
+
+	/** 소비·공과금 각각의 이번 달 합계·건수·지난달 같은 기간·상위 분류 */
+	const natureOfCat = $derived(
+		new Map(data.categories.filter((c) => c.kind === 'spend').map((c) => [c.name, c.nature]))
 	);
+	const natureDetail = $derived(
+		(['consume', 'bill'] as const).map((key) => {
+			const isKey = (name: string) => (natureOfCat.get(name) ?? 'consume') === key;
+			const cats = data.byCategory.filter((c) => isKey(c.name));
+			return {
+				key,
+				label: key === 'consume' ? '소비' : '공과금',
+				color: NATURE_COLOR[key],
+				amount: cats.reduce((sum, c) => sum + c.amount, 0),
+				prev: data.compare.byCategory.filter((c) => isKey(c.name)).reduce((sum, c) => sum + c.amount, 0),
+				count: data.entries.filter((e) => e.kind === 'spend' && isKey(e.category)).length,
+				top: cats.slice(0, 4),
+				more: Math.max(0, cats.length - 4)
+			};
+		})
+	);
+
+	const natureSeries = $derived(
+		data.natureTrend.series.map((x) => ({ ...x, color: NATURE_COLOR[x.key === 'bill' ? 'bill' : 'consume'] }))
+	);
+	const cardSeries = $derived(
+		data.cardTrend.series.map((x, i) => ({ ...x, color: SERIES_COLORS[i % SERIES_COLORS.length] }))
+	);
+	/** 이번 달·전달 대비·월평균(기록이 있는 달만 평균) */
+	function seriesStats(values: number[], all: { values: number[] }[]) {
+		const last = values.length - 1;
+		const active = values.map((_, i) => all.some((x) => x.values[i] > 0));
+		const n = active.filter(Boolean).length;
+		return {
+			cur: values[last] ?? 0,
+			diff: (values[last] ?? 0) - (values[last - 1] ?? 0),
+			avg: n ? Math.round(values.reduce((sum, v, i) => sum + (active[i] ? v : 0), 0) / n) : 0,
+			months: n
+		};
+	}
 
 	const accountNow = $derived(data.accountBalances.reduce((s, a) => s + a.current, 0));
 	const cardOwed = $derived(data.cardDebts.reduce((s, c) => s + c.owed, 0));
@@ -154,118 +199,254 @@
 		</div>
 	</section>
 
-	<div class="grid items-stretch gap-4 lg:grid-cols-2">
-		<!-- 소비 · 공과금 -->
-		<section class="card p-4 sm:p-5" aria-label="소비와 공과금">
-			<header class="flex items-baseline justify-between">
-				<h2 class="card-title">소비 · 공과금</h2>
-				<span class="font-num text-[13px] text-mute tabular-nums">{num(natureTotal)}원</span>
-			</header>
-			{#if natureTotal === 0}
-				<p class="py-8 text-center text-[13px] text-mute">이 달에 기록된 지출이 없어요.</p>
-			{:else}
-				<ul class="mt-4 space-y-4">
-					{#each natureRows as n (n.key)}
-						<li>
-							<div class="flex items-baseline justify-between gap-2 text-[13px]">
-								<a
-									class="font-semibold underline-offset-2 hover:underline"
-									href={resolve(`/entries?m=${data.month}&nature=${n.key}`)}>{n.label}</a
-								>
-								<span class="font-num tabular-nums">
-									<span class="font-semibold">{num(n.amount)}원</span>
-									<span class="text-mute"> · {Math.round((n.amount / natureTotal) * 100)}%</span>
-								</span>
-							</div>
-							<div class="mt-1.5 h-2 overflow-hidden rounded-full bg-surface-2">
-								<div class="h-full rounded-full {n.bar}" style="width: {(n.amount / natureTotal) * 100}%"></div>
-							</div>
-						</li>
-					{/each}
-				</ul>
-				<p class="mt-4 text-[12px] text-mute">분류의 성격은 관리 화면에서 바꿀 수 있어요.</p>
-			{/if}
-		</section>
+	<!-- 소비·공과금 / 통장·카드 + 추이 — 두 열로 쌓아 빈 공간 없이 -->
+	<div class="grid items-start gap-4 xl:grid-cols-2">
+		<div class="space-y-4">
+			<!-- 소비 · 공과금 -->
+			<section class="card p-4 sm:p-5" aria-label="소비와 공과금">
+				<header class="flex flex-wrap items-baseline justify-between gap-2">
+					<h2 class="card-title">소비 · 공과금</h2>
+					<span class="tnum text-[12px] text-mute">
+						이번 달 지출 <b class="font-num text-[15px] text-ink">{num(natureTotal)}원</b>
+					</span>
+				</header>
+				{#if natureTotal === 0}
+					<p class="py-8 text-center text-[13px] text-mute">이 달에 기록된 지출이 없어요.</p>
+				{:else}
+					<!-- 한 줄 비율 막대 -->
+					<div class="mt-3 flex h-3 overflow-hidden rounded-full bg-surface-2" role="img" aria-label="소비와 공과금 비율">
+						{#each natureDetail as n, i (n.key)}
+							{#if n.amount > 0}
+								<span
+									class="h-full {i > 0 ? 'border-l-2 border-surface' : ''}"
+									style="width: {(n.amount / natureTotal) * 100}%; background: {n.color}"
+								></span>
+							{/if}
+						{/each}
+					</div>
 
-		<!-- 통장 · 카드 -->
-		<section class="card p-4 sm:p-5" aria-label="통장과 카드">
-			<header class="flex items-baseline justify-between">
-				<h2 class="card-title">통장 · 카드</h2>
-				<a class="btn-ghost" href={resolve(`/?m=${data.month}`)}>
-					<Icon name="edit" size={12} /> 잔액 기록
-				</a>
-			</header>
-			{#if data.accountBalances.length === 0 && data.cardDebts.length === 0}
-				<p class="py-8 text-center text-[13px] text-mute">
-					관리 화면에서 통장과 카드를 등록하면 여기서 볼 수 있어요.
-				</p>
-			{:else}
-				<ul class="tnum mt-3 divide-y divide-line text-[13px]">
-					{#each data.accountBalances as a (a.id)}
-						<li class="flex items-center justify-between gap-2 py-2">
-							<span class="font-semibold">{a.name}</span>
-							<span class="text-right font-num tabular-nums">
-								<span class={a.current < 0 ? 'text-danger' : ''}>{num(a.current)}원</span>
-								<span class="block text-[11px] text-mute">월초 {num(a.amount)}원</span>
-							</span>
-						</li>
-					{/each}
-					{#each data.cardDebts as c (c.id)}
-						<li class="py-2">
-							<div class="flex items-center justify-between gap-2">
-								<span class="font-semibold">
-									{c.name}
-									
-								</span>
-								<span class="text-right font-num tabular-nums">
-									{num(c.bill.due)}원
-									<span class="block text-[11px] text-mute">
-										{Number(c.bill.month.slice(5))}월 결제 예정 · {md(c.bill.periodFrom)} ~ {md(c.bill.periodTo)} 사용분
+					<div class="mt-4 grid gap-4 sm:grid-cols-2">
+						{#each natureDetail as n (n.key)}
+							<div class="rounded-xl border border-line p-3.5">
+								<div class="flex items-baseline justify-between gap-2">
+									<a
+										class="flex items-center gap-1.5 text-[13.5px] font-bold underline-offset-2 hover:underline"
+										href={resolve(`/entries?m=${data.month}&kind=spend&nature=${n.key}`)}
+									>
+										<span class="h-2.5 w-2.5 rounded-sm" style="background: {n.color}"></span>
+										{n.label}
+									</a>
+									<span class="tnum text-[12px] text-mute">
+										{natureTotal > 0 ? Math.round((n.amount / natureTotal) * 100) : 0}%
 									</span>
-								</span>
+								</div>
+								<p class="tnum mt-1 font-num text-[20px] leading-tight font-semibold">{num(n.amount)}원</p>
+
+								<dl class="tnum mt-2 grid grid-cols-3 gap-1.5 text-[11.5px]">
+									<div class="rounded-lg bg-surface-2 px-2 py-1.5">
+										<dt class="text-mute">건수</dt>
+										<dd class="font-num text-[13px] font-semibold text-ink">{n.count}건</dd>
+									</div>
+									<div class="rounded-lg bg-surface-2 px-2 py-1.5">
+										<dt class="text-mute">건당 평균</dt>
+										<dd class="font-num text-[13px] font-semibold text-ink">
+											{n.count ? compact(Math.round(n.amount / n.count)) : '—'}
+										</dd>
+									</div>
+									<div class="rounded-lg bg-surface-2 px-2 py-1.5">
+										<dt class="text-mute">지난달 대비</dt>
+										<dd
+											class="font-num text-[13px] font-semibold {compareLabel === null
+												? 'text-mute'
+												: n.amount - n.prev > 0
+													? 'text-danger'
+													: n.amount - n.prev < 0
+														? 'text-income'
+														: 'text-mute'}"
+										>
+											{compareLabel === null ? '—' : n.amount === n.prev ? '같음' : signedCompact(n.amount - n.prev)}
+										</dd>
+									</div>
+								</dl>
+
+								{#if n.top.length > 0}
+									<ul class="mt-3 space-y-1.5">
+										{#each n.top as c (c.name)}
+											<li class="text-[12px]">
+												<div class="flex items-baseline justify-between gap-2">
+													<a
+														class="flex min-w-0 items-center gap-1.5 truncate hover:underline"
+														href={resolve(`/entries?m=${data.month}&category=${encodeURIComponent(c.name)}`)}
+													>
+														<span class="h-2 w-2 shrink-0 rounded-full" style="background: {c.color}"></span>
+														<span class="truncate">{c.name}</span>
+													</a>
+													<span class="tnum shrink-0 font-num font-semibold">{num(c.amount)}</span>
+												</div>
+												<div class="mt-0.5 h-1 overflow-hidden rounded-full bg-surface-2">
+													<div class="h-full rounded-full" style="width: {(c.amount / n.top[0].amount) * 100}%; background: {n.color}"></div>
+												</div>
+											</li>
+										{/each}
+									</ul>
+									{#if n.more > 0}
+										<p class="mt-1.5 text-[11px] text-faint">그 밖의 분류 {n.more}개</p>
+									{/if}
+								{:else}
+									<p class="mt-3 text-[12px] text-mute">이 달 {n.label} 기록이 없어요.</p>
+								{/if}
 							</div>
-							<p class="mt-0.5 text-[11.5px] leading-relaxed text-mute">
-								{cycleText(c.cycleStart, c.payDay)}
-								<span class="mt-1 flex flex-wrap items-center gap-1.5">
-									<span class="pill bg-surface-2 text-ink">사용 {num(c.bill.usage)}</span>
-									{#if c.bill.installment > 0}
-										<span class="pill bg-save-soft text-save">할부 {num(c.bill.installment)}</span>
-									{/if}
-									{#if c.bill.carry > 0}
-										<span class="pill bg-surface-2 text-mute">이월 {num(c.bill.carry)}</span>
-									{/if}
-									{#if c.bill.paid > 0}
-										<span class="pill bg-income-soft text-income">결제함 −{num(c.bill.paid)}</span>
-									{/if}
-									<span class="pill bg-brand-soft text-brand">다음 결제 {num(c.bill.next)}</span>
-									{#if c.bill.installLeft > 0}
-										<span class="pill border border-save/30 text-save">남은 할부 {num(c.bill.installLeft)}</span>
-									{/if}
-								</span>
+						{/each}
+					</div>
+					<p class="mt-3 text-[11.5px] text-mute">
+						{compareLabel ? `지난달 대비는 ${compareLabel}과 비교해요. ` : ''}분류의 성격(소비·공과금)은 설정 › 분류·예산에서 바꿀 수 있어요.
+					</p>
+				{/if}
+			</section>
+			<section class="card p-4 sm:p-5" aria-label="소비와 공과금 추이">
+				<header class="flex flex-wrap items-baseline justify-between gap-2">
+					<h2 class="card-title">소비 · 공과금 추이</h2>
+					<span class="text-[11.5px] text-mute">최근 12개월 · 분류의 성격 기준</span>
+				</header>
+				<div class="mt-3">
+					<LineChart
+						months={data.natureTrend.months}
+						series={natureSeries}
+						label="최근 12개월 소비와 공과금 지출"
+						highlight={data.month}
+					/>
+				</div>
+				<ul class="mt-3 grid gap-2 sm:grid-cols-2">
+					{#each natureSeries as s (s.key)}
+						{@const st = seriesStats(s.values, data.natureTrend.series)}
+						<li class="tnum rounded-xl bg-surface-2 px-3 py-2 text-[12px]">
+							<p class="flex items-center gap-1.5 font-semibold">
+								<span class="h-[2px] w-3 rounded" style="background: {s.color}"></span>{s.name}
 							</p>
+							<p class="mt-0.5 flex flex-wrap justify-between gap-x-2 text-mute">
+								<span>이번 달 <b class="font-num text-ink">{num(st.cur)}</b></span>
+								<span class={st.diff > 0 ? 'text-danger' : st.diff < 0 ? 'text-income' : ''}>전달 대비 {st.diff === 0 ? '같음' : signed(st.diff)}</span>
+							</p>
+							<p class="text-mute">월평균 <span class="font-num">{num(st.avg)}</span> ({st.months}개월)</p>
 						</li>
 					{/each}
 				</ul>
-				<dl class="tnum mt-3 space-y-1 rounded-xl bg-surface-2 px-3 py-2.5 text-[12.5px]">
-					<div class="flex justify-between">
-						<dt class="text-mute">통장 합계</dt>
-						<dd class="font-num tabular-nums">{num(accountNow)}원</dd>
+			</section>
+		</div>
+		<div class="space-y-4">
+			<!-- 통장 · 카드 -->
+			<section class="card p-4 sm:p-5" aria-label="통장과 카드">
+				<header class="flex items-baseline justify-between">
+					<h2 class="card-title">통장 · 카드</h2>
+					<a class="btn-ghost" href={resolve(`/?m=${data.month}`)}>
+						<Icon name="edit" size={12} /> 잔액 기록
+					</a>
+				</header>
+				{#if data.accountBalances.length === 0 && data.cardDebts.length === 0}
+					<p class="py-8 text-center text-[13px] text-mute">
+						설정에서 통장과 카드를 등록하면 여기서 볼 수 있어요.
+					</p>
+				{:else}
+					<ul class="tnum mt-3 divide-y divide-line text-[13px]">
+						{#each data.accountBalances as a (a.id)}
+							<li class="flex items-center justify-between gap-2 py-2">
+								<span class="font-semibold">{a.name}</span>
+								<span class="text-right font-num tabular-nums">
+									<span class={a.current < 0 ? 'text-danger' : ''}>{num(a.current)}원</span>
+									<span class="block text-[11px] text-mute">월초 {num(a.amount)}원</span>
+								</span>
+							</li>
+						{/each}
+						{#each data.cardDebts as c (c.id)}
+							<li class="py-2">
+								<div class="flex items-center justify-between gap-2">
+									<span class="font-semibold">
+										{c.name}
+										
+									</span>
+									<span class="text-right font-num tabular-nums">
+										{num(c.bill.due)}원
+										<span class="block text-[11px] text-mute">
+											{Number(c.bill.month.slice(5))}월 결제 예정 · {md(c.bill.periodFrom)} ~ {md(c.bill.periodTo)} 사용분
+										</span>
+									</span>
+								</div>
+								<p class="mt-0.5 text-[11.5px] leading-relaxed text-mute">
+									{cycleText(c.cycleStart, c.payDay)}
+									<span class="mt-1 flex flex-wrap items-center gap-1.5">
+										<span class="pill bg-surface-2 text-ink">사용 {num(c.bill.usage)}</span>
+										{#if c.bill.installment > 0}
+											<span class="pill bg-save-soft text-save">할부 {num(c.bill.installment)}</span>
+										{/if}
+										{#if c.bill.carry > 0}
+											<span class="pill bg-surface-2 text-mute">이월 {num(c.bill.carry)}</span>
+										{/if}
+										{#if c.bill.paid > 0}
+											<span class="pill bg-income-soft text-income">결제함 −{num(c.bill.paid)}</span>
+										{/if}
+										<span class="pill bg-brand-soft text-brand">다음 결제 {num(c.bill.next)}</span>
+										{#if c.bill.installLeft > 0}
+											<span class="pill border border-save/30 text-save">남은 할부 {num(c.bill.installLeft)}</span>
+										{/if}
+									</span>
+								</p>
+							</li>
+						{/each}
+					</ul>
+					<dl class="tnum mt-3 space-y-1 rounded-xl bg-surface-2 px-3 py-2.5 text-[12.5px]">
+						<div class="flex justify-between">
+							<dt class="text-mute">통장 합계</dt>
+							<dd class="font-num tabular-nums">{num(accountNow)}원</dd>
+						</div>
+						<div class="flex justify-between">
+							<dt class="text-mute">카드 미결제 전체 (남은 할부 포함)</dt>
+							<dd class="font-num tabular-nums">−{num(cardOwed)}원</dd>
+						</div>
+						<div class="flex justify-between font-semibold">
+							<dt>카드대금을 모두 내고 나면</dt>
+							<dd class="font-num tabular-nums">{num(accountNow - cardOwed)}원</dd>
+						</div>
+						<div class="flex justify-between text-mute">
+							<dt>이번 달 카드대금 결제</dt>
+							<dd class="font-num tabular-nums">{num(paidThisMonth)}원</dd>
+						</div>
+					</dl>
+				{/if}
+			</section>
+			<section class="card p-4 sm:p-5" aria-label="카드별 사용 추이">
+				<header class="flex flex-wrap items-baseline justify-between gap-2">
+					<h2 class="card-title">카드별 사용 추이</h2>
+					<span class="text-[11.5px] text-mute">최근 12개월 · 사용한 날 기준(할부는 전체 금액)</span>
+				</header>
+				{#if cardSeries.length === 0}
+					<p class="py-8 text-center text-[13px] text-mute">등록된 카드가 없어요.</p>
+				{:else}
+					<div class="mt-3">
+						<LineChart
+							months={data.cardTrend.months}
+							series={cardSeries}
+							label="최근 12개월 카드별 사용 금액"
+							highlight={data.month}
+						/>
 					</div>
-					<div class="flex justify-between">
-						<dt class="text-mute">카드 미결제 전체 (남은 할부 포함)</dt>
-						<dd class="font-num tabular-nums">−{num(cardOwed)}원</dd>
-					</div>
-					<div class="flex justify-between font-semibold">
-						<dt>카드대금을 모두 내고 나면</dt>
-						<dd class="font-num tabular-nums">{num(accountNow - cardOwed)}원</dd>
-					</div>
-					<div class="flex justify-between text-mute">
-						<dt>이번 달 카드대금 결제</dt>
-						<dd class="font-num tabular-nums">{num(paidThisMonth)}원</dd>
-					</div>
-				</dl>
-			{/if}
-		</section>
+					<ul class="mt-3 grid gap-2 sm:grid-cols-2">
+						{#each cardSeries as s (s.key)}
+							{@const st = seriesStats(s.values, data.cardTrend.series)}
+							<li class="tnum rounded-xl bg-surface-2 px-3 py-2 text-[12px]">
+								<p class="flex items-center gap-1.5 font-semibold">
+									<span class="h-[2px] w-3 rounded" style="background: {s.color}"></span>{s.name}
+								</p>
+								<p class="mt-0.5 flex flex-wrap justify-between gap-x-2 text-mute">
+									<span>이번 달 <b class="font-num text-ink">{num(st.cur)}</b></span>
+									<span class={st.diff > 0 ? 'text-danger' : st.diff < 0 ? 'text-income' : ''}>전달 대비 {st.diff === 0 ? '같음' : signed(st.diff)}</span>
+								</p>
+								<p class="text-mute">월평균 <span class="font-num">{num(st.avg)}</span> ({st.months}개월)</p>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			</section>
+		</div>
 	</div>
 
 	<!-- 남은 돈 변화 -->
@@ -315,7 +496,7 @@
 		{#if data.budgets.length === 0}
 			<p class="py-6 text-center text-[13px] leading-relaxed text-mute">
 				분류마다 월 예산을 정해 두면 80%를 넘을 때 달력과 입력 화면에서 알려줘요.<br />
-				관리 화면의 분류에서 예산을 정할 수 있어요.
+				설정 › 분류·예산에서 분류별 예산을, 달력 화면에서 이번 달 전체 예산을 정할 수 있어요.
 			</p>
 		{:else}
 			<ul class="mt-4 grid gap-x-8 gap-y-4 md:grid-cols-2">
@@ -384,7 +565,7 @@
 			{#if data.byCategory.length === 0}
 				<p class="py-8 text-center text-[13px] text-mute">이 달에 기록된 지출이 없어요.</p>
 			{:else}
-				<div class="mt-4 flex flex-col items-center gap-5 sm:flex-row">
+				<div class="mt-4 flex flex-col items-center gap-5 sm:flex-row sm:items-start">
 					<svg
 						viewBox="0 0 140 140"
 						class="h-36 w-36 shrink-0 -rotate-90"
@@ -489,7 +670,7 @@
 
 		{#if data.savingsGoals.length === 0}
 			<p class="py-8 text-center text-[13px] text-mute">
-				저축 목표가 없어요. 관리 화면에서 만들 수 있어요.
+				저축 목표가 없어요. 설정에서 만들 수 있어요.
 			</p>
 		{:else}
 			<ul class="mt-3 grid gap-3 md:grid-cols-2">
@@ -517,15 +698,16 @@
 	<section class="card p-4 sm:p-5" aria-label="월별 추이">
 		<header class="flex flex-wrap items-baseline justify-between gap-2">
 			<h2 class="card-title">월별 추이</h2>
-			<span class="text-[11.5px] text-mute">최근 12개월 · 평균 지출 {num(trendAvg)}원</span>
+			<span class="text-[11.5px] text-mute">최근 {trendRows.length}개월 · 평균 지출 {num(trendAvg)}원</span>
 		</header>
 		<div class="mt-3 overflow-x-auto">
-			<table class="tnum w-full min-w-[620px] text-[12.5px]">
+			<table class="tnum w-full min-w-[700px] text-[12.5px]">
 				<thead>
 					<tr class="text-[11.5px] text-mute">
 						<th class="py-1.5 pr-2 text-left font-semibold">월</th>
 						<th class="px-2 text-right font-semibold">입금</th>
 						<th class="px-2 text-right font-semibold">지출</th>
+						<th class="px-2 text-right font-semibold">예산 대비</th>
 						<th class="px-2 text-right font-semibold">저축</th>
 						<th class="px-2 text-right font-semibold">순증감</th>
 						<th class="px-2 text-right font-semibold">카드대금 결제</th>
@@ -533,7 +715,7 @@
 					</tr>
 				</thead>
 				<tbody class="divide-y divide-line">
-					{#each data.trend as t (t.month)}
+					{#each trendRows as t (t.month)}
 						{@const net = t.income - t.spend - t.save}
 						<tr class={t.month === data.month ? 'bg-brand-soft/60 font-semibold' : ''}>
 							<td class="py-2 pr-2">
@@ -543,6 +725,16 @@
 							</td>
 							<td class="px-2 text-right font-num text-income">{t.income ? `+${num(t.income)}` : '·'}</td>
 							<td class="px-2 text-right font-num">{t.spend ? `-${num(t.spend)}` : '·'}</td>
+							<td
+								class="px-2 text-right font-num {t.budget && t.budgetUsed > t.budget
+									? 'text-danger'
+									: t.budget && t.budgetUsed >= t.budget * 0.8
+										? 'text-brand'
+										: 'text-income'}"
+								title={t.budget ? `예산 ${num(t.budget)}원 중 ${num(t.budgetUsed)}원` : undefined}
+							>
+								{t.budget ? `${Math.round((t.budgetUsed / t.budget) * 100)}%` : '·'}
+							</td>
 							<td class="px-2 text-right font-num text-save">{t.save ? num(t.save) : '·'}</td>
 							<td
 								class="px-2 text-right font-num {net > 0 ? 'text-income' : net < 0 ? 'text-danger' : 'text-mute'}"

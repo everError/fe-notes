@@ -73,7 +73,7 @@ export const ledgerActions = {
 				where: 'add',
 				message: db.listSavingsGoals().length
 					? '저축할 목표를 골라 주세요.'
-					: '먼저 관리 화면에서 저축 목표를 만들어 주세요.'
+					: '먼저 설정에서 저축 목표를 만들어 주세요.'
 			});
 
 		db.addEntry(date, kind, amount, category, memo, methodId, goalId, installmentsOf(kind, methodId, form));
@@ -114,7 +114,7 @@ export const ledgerActions = {
 				where: 'update',
 				message: db.listSavingsGoals().length
 					? '저축할 목표를 골라 주세요.'
-					: '먼저 관리 화면에서 저축 목표를 만들어 주세요.'
+					: '먼저 설정에서 저축 목표를 만들어 주세요.'
 			});
 
 		db.updateEntry(
@@ -192,12 +192,16 @@ export const ledgerActions = {
 		if (!DATE_RE.test(date) || date > dateKey(new Date()))
 			return fail(400, { where: 'adjustCard', message: '오늘까지의 날짜만 기록할 수 있어요.' });
 		if (!Number.isFinite(target) || target < 0)
-			return fail(400, { where: 'adjustCard', message: '명세서 금액을 입력해 주세요.' });
+			return fail(400, { where: 'adjustCard', message: '명세서 청구액을 입력해 주세요.' });
 		// 화면에 보이던 값이 아니라 지금 서버가 계산한 금액을 기준으로 차이를 구한다
-		const diff = target - (db.cardDueAt(cardId, date) ?? 0);
+		const billMonthRaw = String(form.get('billMonth') ?? '');
+		const cur = db.cardStatementBilled(cardId, date, isValidMonth(billMonthRaw) ? billMonthRaw : null);
+		if (!cur) return fail(400, { where: 'adjustCard', message: '카드를 골라 주세요.' });
+		// 그 달 명세서에 찍힌 청구액과 지금 계산된 청구액의 차이를 조정으로 남긴다
+		const diff = target - cur.billed;
 		if (diff === 0)
 			return fail(400, { where: 'adjustCard', message: '지금 계산된 금액과 같아서 맞출 게 없어요.' });
-		db.addCardAdjustment(date, cardId, diff, memo || '명세서 금액에 맞춤');
+		db.addCardAdjustment(date, cardId, diff, memo || '명세서 금액에 맞춤', cur.month);
 		return { where: 'adjustCard', ok: true };
 	},
 
@@ -245,6 +249,23 @@ export const ledgerActions = {
 		if (id === null) return fail(400, { where: 'deleteTransfer', message: '잘못된 기록이에요.' });
 		db.deleteTransfer(id);
 		return { where: 'deleteTransfer', ok: true };
+	},
+
+	/** 이번 달 예산 — 정한 달부터 다음에 바꿀 때까지 이어진다 */
+	setMonthBudget: async ({ request }) => {
+		const form = await request.formData();
+		const month = String(form.get('month') ?? '');
+		if (!isValidMonth(month))
+			return fail(400, { where: 'setMonthBudget', message: '잘못된 달이에요.' });
+		if (form.get('clear') === '1') {
+			db.setMonthBudget(month, 0, false);
+			return { where: 'setMonthBudget', ok: true };
+		}
+		const amount = parseAmount(form.get('amount'));
+		if (!Number.isFinite(amount) || amount <= 0)
+			return fail(400, { where: 'setMonthBudget', message: '예산 금액을 입력해 주세요.' });
+		db.setMonthBudget(month, amount, form.get('excludeFixed') === 'on');
+		return { where: 'setMonthBudget', ok: true };
 	},
 
 	/** 지정일이 지났지만 아직 기록하지 않은 고정지출을 한 번에 기록한다 */

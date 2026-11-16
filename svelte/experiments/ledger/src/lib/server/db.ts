@@ -15,12 +15,16 @@ import type {
 	Nature,
 	Category,
 	BudgetInfo,
+	MonthBudget,
 	AssetsData,
+	CardBook,
+	CardStatement,
 	CardAdjustment,
 	CardPlan,
 	CardScheduleItem,
 	CategoryYear,
 	InstallmentInfo,
+	SeriesTrend,
 	TrendRow,
 	CardBill,
 	CardDebt,
@@ -47,13 +51,13 @@ let db: DatabaseSync;
 
 /** 쓰던 DB 는 구조를 바꾸기 전에 한 번 통째로 복사해 둔다(data/backups) */
 function backupOnce(db: DatabaseSync): void {
-	const marker = path.join(path.dirname(DB_PATH), '.backup-ledger-v4');
+	const marker = path.join(path.dirname(DB_PATH), '.backup-ledger-v6');
 	if (fs.existsSync(marker)) return;
 	try {
 		const dir = path.join(path.dirname(DB_PATH), 'backups');
 		fs.mkdirSync(dir, { recursive: true });
 		const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-		const target = path.join(dir, `ledger-before-v4-${stamp}.db`).replace(/'/g, "''");
+		const target = path.join(dir, `ledger-before-v6-${stamp}.db`).replace(/'/g, "''");
 		db.exec(`VACUUM INTO '${target}'`);
 		fs.writeFileSync(marker, stamp);
 	} catch (err) {
@@ -186,6 +190,11 @@ function migrate(db: DatabaseSync): void {
 	}
 	db.exec('CREATE INDEX IF NOT EXISTS idx_entries_date ON entries (date);');
 	db.exec(`
+		CREATE TABLE IF NOT EXISTS month_budgets (
+			month TEXT PRIMARY KEY,
+			amount INTEGER NOT NULL CHECK (amount >= 0),
+			exclude_fixed INTEGER NOT NULL DEFAULT 0
+		);
 		CREATE TABLE IF NOT EXISTS card_adjustments (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			date TEXT NOT NULL,
@@ -211,6 +220,11 @@ function migrate(db: DatabaseSync): void {
 		db.exec('ALTER TABLE payment_methods ADD COLUMN pay_day INTEGER');
 	if (!methodCols.some((c) => c.name === 'cycle_start'))
 		db.exec('ALTER TABLE payment_methods ADD COLUMN cycle_start INTEGER NOT NULL DEFAULT 1');
+	const adjCols = db.prepare('PRAGMA table_info(card_adjustments)').all() as unknown as {
+		name: string;
+	}[];
+	if (!adjCols.some((c) => c.name === 'bill_month'))
+		db.exec('ALTER TABLE card_adjustments ADD COLUMN bill_month TEXT');
 	const fixedCols = db.prepare('PRAGMA table_info(fixed_defs)').all() as unknown as { name: string }[];
 	if (!fixedCols.some((c) => c.name === 'method_id'))
 		db.exec('ALTER TABLE fixed_defs ADD COLUMN method_id INTEGER');
@@ -315,7 +329,7 @@ function insertEntry(
 function seed(): void {
 	const db = getDb();
 	db.exec(
-		'DELETE FROM fixed_log; DELETE FROM entries; DELETE FROM fixed_defs; DELETE FROM month_start; DELETE FROM account_balances; DELETE FROM card_payments; DELETE FROM card_adjustments; DELETE FROM transfers;'
+		'DELETE FROM fixed_log; DELETE FROM entries; DELETE FROM fixed_defs; DELETE FROM month_start; DELETE FROM account_balances; DELETE FROM card_payments; DELETE FROM card_adjustments; DELETE FROM transfers; DELETE FROM month_budgets;'
 	);
 	db.exec(
 		'DELETE FROM categories; DELETE FROM payment_methods; DELETE FROM savings_goals; DELETE FROM category_budgets;'
@@ -601,7 +615,7 @@ export function clearAll(): void {
 	const db = getDb();
 	db.exec(`
 		DELETE FROM fixed_log; DELETE FROM entries; DELETE FROM fixed_defs; DELETE FROM month_start;
-		DELETE FROM account_balances; DELETE FROM card_payments; DELETE FROM card_adjustments; DELETE FROM transfers; DELETE FROM category_budgets; DELETE FROM savings_goals; DELETE FROM payment_methods;
+		DELETE FROM account_balances; DELETE FROM card_payments; DELETE FROM card_adjustments; DELETE FROM transfers; DELETE FROM month_budgets; DELETE FROM category_budgets; DELETE FROM savings_goals; DELETE FROM payment_methods;
 		DELETE FROM categories WHERE builtin = 0;
 	`);
 	ensureBuiltinData(false);
@@ -641,17 +655,36 @@ export function addCardPayment(
 }
 
 /** 명세서에 맞춰 카드 미결제 금액을 늘리거나(+) 줄인다(−) */
-export function addCardAdjustment(date: string, cardId: number, amount: number, memo: string): number {
+export function addCardAdjustment(
+	date: string,
+	cardId: number,
+	amount: number,
+	memo: string,
+	billMonth: string | null = null
+): number {
 	const res = getDb()
-		.prepare('INSERT INTO card_adjustments (date, card_id, amount, memo) VALUES (?, ?, ?, ?)')
-		.run(date, cardId, amount, memo);
+		.prepare(
+			'INSERT INTO card_adjustments (date, card_id, amount, memo, bill_month) VALUES (?, ?, ?, ?, ?)'
+		)
+		.run(date, cardId, amount, memo, billMonth);
 	return Number(res.lastInsertRowid);
 }
 
-/** asOf 날짜 기준으로 다음 결제일에 낼 금액(이번 결제 예정액) — 카드가 없으면 null */
-export function cardDueAt(cardId: number, asOf: string): number | null {
+/**
+ * asOf 날짜 기준으로 한 명세서(이번 결제 또는 다음 결제)에 아직 남은 금액 — 명세서 금액에 맞출 때의 기준.
+ * billMonth 가 이번·다음 결제 달이 아니면 이번 결제 달로 본다. 카드가 없으면 null.
+ */
+export function cardDueAt(
+	cardId: number,
+	asOf: string,
+	billMonth?: string | null
+): { month: string; raw: number } | null {
 	const card = listPaymentMethods().find((m) => m.id === cardId && m.kind === 'card');
-	return card ? cardBilling(loadLedger(), card, asOf).dueRaw : null;
+	if (!card) return null;
+	const r = cardSchedule(loadLedger(), card, asOf);
+	const due = r.plan.dueMonth;
+	const month = billMonth === addMonths(due, 1) ? billMonth : due;
+	return { month, raw: month === due ? r.plan.dueRaw : (r.raw.get(month) ?? 0) };
 }
 
 export function deleteCardAdjustment(id: number): void {
@@ -833,85 +866,34 @@ function periodOf(B: string, S: number, payDay: number | null): { from: string; 
 /**
  * 카드 청구 현황. 사용한 금액은 그 이용기간이 끝난 뒤 첫 결제일에 청구된다
  * (예: 이용기간 1일~말일, 결제일 15일 → 11월 사용분은 12월 15일 결제). 할부는 첫 청구부터 매달 나뉘어 청구된다.
- * asOf 시점에서 다음 결제일이 있는 달까지 청구된 금액 중 아직 결제하지 않은 것이 이번 결제 예정액이다.
+ * 결제일이 지났는데 아직 다 내지 않은 청구가 있으면 그 달을 '이번 결제(결제일 지남)'로 계속 보여 준다.
  */
 function cardBilling(L: Ledger, card: PaymentMethod, asOf: string): CardBill {
-	const db = getDb();
-	const S = card.cycleStart;
-	const asOfMonth = asOf.slice(0, 7);
-	const a = (L.anchors.get(card.id) ?? []).filter(([m]) => m <= asOfMonth).pop();
-	// 기록한 적 없으면 처음 사용분부터 센다
-	const floor = a ? `${a[0]}-01` : '0000-00-00';
-	const carry = a ? a[1] : 0;
-	const purchases = db
-		.prepare(
-			"SELECT date, amount, installments FROM entries WHERE kind = 'spend' AND method_id = ? AND date >= ? AND date <= ?"
-		)
-		.all(card.id, floor, asOf) as unknown as { date: string; amount: number; installments: number }[];
-	const paid = (
-		db
-			.prepare(
-				'SELECT COALESCE(SUM(amount), 0) AS s FROM card_payments WHERE card_id = ? AND date >= ? AND date <= ?'
-			)
-			.get(card.id, floor, asOf) as { s: number }
-	).s;
-	const adjust = (
-		db
-			.prepare(
-				'SELECT COALESCE(SUM(amount), 0) AS s FROM card_adjustments WHERE card_id = ? AND date >= ? AND date <= ?'
-			)
-			.get(card.id, floor, asOf) as { s: number }
-	).s;
-
-	const day = Number(asOf.slice(8, 10));
-	const dueMonth = card.payDay !== null && day > card.payDay ? addMonths(asOfMonth, 1) : asOfMonth;
-	const nextMonth = addMonths(dueMonth, 1);
-	let usage = 0;
-	let installment = 0;
-	let installLeft = 0;
-	let bought = 0;
-	
-	for (const p of purchases) {
-		const n = Math.max(1, p.installments);
-		const base = Math.floor(p.amount / n);
-		const firstBill = billMonthOf(cycleStartMonth(p.date, S), S, card.payDay);
-		bought += p.amount;
-		for (let i = 1; i <= n; i++) {
-			const portion = i === n ? p.amount - base * (n - 1) : base;
-			const billMonth = addMonths(firstBill, i - 1);
-			
-			if (billMonth <= dueMonth) {
-				if (n > 1) installment += portion;
-				else usage += portion;
-			} else if (n > 1) installLeft += portion;
-		}
-	}
-	const owed = carry + bought + adjust - paid;
-	// 이미 결제한 금액과 할인 조정까지 반영한 금액은 일정 계산과 같은 규칙으로 구한다
-	const sp = cardSchedule(L, card, asOf).plan;
-	const sched = sp.schedule;
-	const due = Math.max(0, sched.find((s) => s.month === dueMonth)?.amount ?? 0);
-	const next = Math.max(0, sched.find((s) => s.month === nextMonth)?.amount ?? 0);
-	const period = periodOf(dueMonth, S, card.payDay);
-	const nextPeriod = periodOf(nextMonth, S, card.payDay);
+	const r = cardSchedule(L, card, asOf);
+	const p = r.plan;
+	const nextMonth = addMonths(p.dueMonth, 1);
+	const period = periodOf(p.dueMonth, card.cycleStart, card.payDay);
+	const nextPeriod = periodOf(nextMonth, card.cycleStart, card.payDay);
 	return {
-		month: dueMonth,
+		month: p.dueMonth,
 		payDay: card.payDay,
+		overdue: p.overdue,
 		periodFrom: period.from,
 		periodTo: period.to,
 		nextMonth,
-		next,
+		next: Math.max(0, p.schedule.find((s) => s.month === nextMonth)?.amount ?? 0),
+		nextRaw: r.raw.get(nextMonth) ?? 0,
 		nextFrom: nextPeriod.from,
 		nextTo: nextPeriod.to,
-		carry,
-		adjust,
-		usage,
-		installment,
-		paid,
-		due,
-		dueRaw: sp.dueRaw,
-		later: Math.max(0, owed - due),
-		installLeft
+		carry: r.parts.carry,
+		adjust: r.parts.adjust,
+		usage: r.parts.usage,
+		installment: r.parts.installment,
+		paid: r.paid,
+		due: p.due,
+		dueRaw: p.dueRaw,
+		later: Math.max(0, p.owed - p.due),
+		installLeft: r.parts.installLeft
 	};
 }
 
@@ -1158,6 +1140,54 @@ export function setBudget(category: string, amount: number | null): void {
 			'INSERT INTO category_budgets (category, amount) VALUES (?, ?) ON CONFLICT(category) DO UPDATE SET amount = excluded.amount'
 		).run(category, amount);
 	}
+}
+
+/* ------------------------------------------------------------------ */
+/* 한 달 예산 — 정한 달부터 다음에 바꿀 때까지 매달 이어진다               */
+/* ------------------------------------------------------------------ */
+
+/** month 에 적용되는 예산 설정 — 금액 0 은 "이 달부터 예산 없음" */
+export function getMonthBudgetSetting(
+	month: string
+): { amount: number; excludeFixed: boolean; fromMonth: string } | null {
+	const r = getDb()
+		.prepare(
+			'SELECT month, amount, exclude_fixed FROM month_budgets WHERE month <= ? ORDER BY month DESC LIMIT 1'
+		)
+		.get(month) as { month: string; amount: number; exclude_fixed: number } | undefined;
+	if (!r || r.amount <= 0) return null;
+	return { amount: r.amount, excludeFixed: r.exclude_fixed === 1, fromMonth: r.month };
+}
+
+/** month 부터 적용할 예산을 정한다(amount 0 이면 이 달부터 예산 없음) */
+export function setMonthBudget(month: string, amount: number, excludeFixed: boolean): void {
+	getDb()
+		.prepare(
+			'INSERT INTO month_budgets (month, amount, exclude_fixed) VALUES (?, ?, ?) ON CONFLICT(month) DO UPDATE SET amount = excluded.amount, exclude_fixed = excluded.exclude_fixed'
+		)
+		.run(month, Math.max(0, Math.round(amount)), excludeFixed ? 1 : 0);
+}
+
+/** 그 달 예산 현황 — spend 는 그 달 지출 합계, fixed 는 그중 고정지출 */
+function budgetStatus(month: string, spend: number, fixed: number): MonthBudget | null {
+	const s = getMonthBudgetSetting(month);
+	if (!s) return null;
+	const used = spend - (s.excludeFixed ? fixed : 0);
+	const now = new Date();
+	const days = daysInMonthOf(month);
+	const thisMonth = monthKey(now);
+	const elapsed = month < thisMonth ? days : month > thisMonth ? 0 : now.getDate();
+	const pct = Math.round((used / s.amount) * 100);
+	return {
+		amount: s.amount,
+		excludeFixed: s.excludeFixed,
+		fromMonth: s.fromMonth,
+		used,
+		left: s.amount - used,
+		pct,
+		ideal: Math.round((s.amount * elapsed) / days),
+		level: used > s.amount ? 'over' : pct >= 80 ? 'warn' : 'ok'
+	};
 }
 
 /** 그 달의 마감 잔액 — 시작금액이 없으면 null */
@@ -1740,6 +1770,7 @@ export function getMonthData(month: string, selectedDay: number): MonthData {
 		paymentMethods: listPaymentMethods(),
 		savingsGoals,
 		monthSavePlan,
+		monthBudget: budgetStatus(month, spendTotal, fixedTotal),
 		budgets,
 		compare,
 		prevBalance: monthBalance(prevMonth),
@@ -1755,28 +1786,80 @@ export function getMonthData(month: string, selectedDay: number): MonthData {
 /* 자산 · 결제 일정 · 월별 추이 · 내보내기 (모두 읽기 전용)                */
 /* ------------------------------------------------------------------ */
 
-/** 카드 한 장의 앞으로의 청구 일정과 진행 중인 할부 */
+/** 이 날짜 기준으로 '다음 결제일'이 있는 달 — 결제일이 이미 지났으면 다음 달 */
+function nominalDueMonth(card: PaymentMethod, date: string): string {
+	const m = date.slice(0, 7);
+	return card.payDay !== null && Number(date.slice(8, 10)) > card.payDay ? addMonths(m, 1) : m;
+}
+
+/**
+ * 결제는 먼저 청구된 달부터 채운다. 할인처럼 청구액보다 큰 마이너스는 다음 청구에서 마저 깎는다.
+ * raw 는 그 달에 아직 남은 금액(첫 달은 결제를 모두 뺀 값이라 0보다 작을 수 있다 — 미리 낸 금액).
+ */
+function payFirst(buckets: Map<string, number>, paid: number) {
+	let rest = paid;
+	let credit = 0;
+	const items: [string, number][] = [];
+	const raw = new Map<string, number>();
+	const cutAt = new Map<string, number>(); // 그 달 청구에 채운 결제액
+	[...buckets.entries()]
+		.sort((x, y) => x[0].localeCompare(y[0]))
+		.forEach(([month, value], i) => {
+			let amount = value;
+			let cut = 0;
+			if (rest > 0 && amount > 0) {
+				cut = Math.min(rest, amount);
+				amount -= cut;
+				rest -= cut;
+			}
+			let used = 0;
+			if (amount < 0) {
+				credit -= amount;
+				amount = 0;
+			} else if (credit > 0 && amount > 0) {
+				used = Math.min(credit, amount);
+				amount -= used;
+				credit -= used;
+			}
+			raw.set(month, i === 0 ? value - paid : value - cut - used);
+			cutAt.set(month, cut);
+			items.push([month, amount]);
+		});
+	return { items, raw, cutAt };
+}
+
+/** 카드 한 장의 청구 계산 — 결제 일정, 이번 결제 구성, 진행 중인 할부 */
 function cardSchedule(
 	L: Ledger,
 	card: PaymentMethod,
 	asOf: string
-): { plan: CardPlan; installs: InstallmentInfo[] } {
+): {
+	plan: CardPlan;
+	installs: InstallmentInfo[];
+	parts: { carry: number; adjust: number; usage: number; installment: number; installLeft: number };
+	paid: number;
+	raw: Map<string, number>;
+	statements: CardStatement[];
+} {
 	const db = getDb();
 	const S = card.cycleStart;
 	const asOfMonth = asOf.slice(0, 7);
 	const a = (L.anchors.get(card.id) ?? []).filter(([m]) => m <= asOfMonth).pop();
+	// 기록한 적 없으면 처음 사용분부터 센다
 	const floor = a ? `${a[0]}-01` : '0000-00-00';
 	const carry = a ? a[1] : 0;
-	const sumOf = (table: 'card_payments' | 'card_adjustments') =>
-		(
-			db
-				.prepare(
-					`SELECT COALESCE(SUM(amount), 0) AS s FROM ${table} WHERE card_id = ? AND date >= ? AND date <= ?`
-				)
-				.get(card.id, floor, asOf) as { s: number }
-		).s;
-	const paid = sumOf('card_payments');
-	const adjust = sumOf('card_adjustments');
+	const paid = (
+		db
+			.prepare(
+				'SELECT COALESCE(SUM(amount), 0) AS s FROM card_payments WHERE card_id = ? AND date >= ? AND date <= ?'
+			)
+			.get(card.id, floor, asOf) as { s: number }
+	).s;
+	const adjustments = db
+		.prepare(
+			'SELECT date, amount, bill_month FROM card_adjustments WHERE card_id = ? AND date >= ? AND date <= ?'
+		)
+		.all(card.id, floor, asOf) as unknown as { date: string; amount: number; bill_month: string | null }[];
 	const purchases = db
 		.prepare(
 			"SELECT id, date, amount, installments, memo, category FROM entries WHERE kind = 'spend' AND method_id = ? AND date >= ? AND date <= ? ORDER BY date, id"
@@ -1790,34 +1873,81 @@ function cardSchedule(
 		category: string;
 	}[];
 
-	const day = Number(asOf.slice(8, 10));
-	const dueMonth = card.payDay !== null && day > card.payDay ? addMonths(asOfMonth, 1) : asOfMonth;
-	const buckets = new Map<string, number>();
-	// 이미 지난 청구 달에 남은 금액은 이번 결제에 합쳐 낸다
-	const put = (m: string, v: number) => {
-		const key = m < dueMonth ? dueMonth : m;
-		buckets.set(key, (buckets.get(key) ?? 0) + v);
+	// 1) 실제로 청구되는 달별 금액
+	const gross = new Map<string, number>();
+	const add = (m: string, v: number) => gross.set(m, (gross.get(m) ?? 0) + v);
+	type Parts = { usage: number; installment: number; carry: number; adjust: number };
+	const partsAt = new Map<string, Parts>();
+	const part = (m: string, k: keyof Parts, v: number) => {
+		const p = partsAt.get(m) ?? { usage: 0, installment: 0, carry: 0, adjust: 0 };
+		p[k] += v;
+		partsAt.set(m, p);
 	};
-	put(dueMonth, carry + adjust);
-
-	const installs: InstallmentInfo[] = [];
-	let bought = 0;
-	for (const p of purchases) {
+	if (a) {
+		add(a[0], carry);
+		part(a[0], 'carry', carry);
+	}
+	// 조정은 맞춘 그 명세서 달에(예전 기록은 조정한 날 기준의 결제 달에)
+	const adjBucket = (r: { date: string; bill_month: string | null }) =>
+		r.bill_month ?? nominalDueMonth(card, r.date);
+	for (const r of adjustments) {
+		add(adjBucket(r), r.amount);
+		part(adjBucket(r), 'adjust', r.amount);
+	}
+	const portions = purchases.map((p) => {
 		const n = Math.max(1, p.installments);
 		const base = Math.floor(p.amount / n);
 		const firstBill = billMonthOf(cycleStartMonth(p.date, S), S, card.payDay);
+		const list = Array.from({ length: n }, (_, k) => ({
+			month: addMonths(firstBill, k),
+			amount: k === n - 1 ? p.amount - base * (n - 1) : base
+		}));
+		for (const x of list) {
+			add(x.month, x.amount);
+			part(x.month, n > 1 ? 'installment' : 'usage', x.amount);
+		}
+		return { p, n, base, firstBill, list };
+	});
+
+	// 2) 결제일이 지났는데 아직 다 내지 않은 청구가 있으면, 그 달이 '이번 결제'(결제일 지남)
+	const nominal = nominalDueMonth(card, asOf);
+	const pass1 = payFirst(gross, paid);
+	const overdueMonths = pass1.items.filter(([m, v]) => m < nominal && v > 0).map(([m]) => m);
+	const dueMonth = overdueMonths.length ? overdueMonths[overdueMonths.length - 1] : nominal;
+
+	// 3) 이번 결제 달보다 앞선 청구는 이번 결제에 합친다
+	const merged = new Map<string, number>();
+	for (const [m, v] of gross) {
+		const k = m < dueMonth ? dueMonth : m;
+		merged.set(k, (merged.get(k) ?? 0) + v);
+	}
+	const pass2 = payFirst(merged, paid);
+	const schedule: CardScheduleItem[] = pass2.items
+		.filter(([, v]) => v !== 0)
+		.map(([month, amount]) => ({ month, amount, ...periodOf(month, S, card.payDay) }));
+
+	// 이번 결제의 구성과 진행 중인 할부
+	let usage = 0;
+	let installment = 0;
+	let installLeft = 0;
+	let bought = 0;
+	const installs: InstallmentInfo[] = [];
+	for (const { p, n, base, firstBill, list } of portions) {
 		bought += p.amount;
 		let billed = 0;
 		let left = 0;
-		for (let i = 1; i <= n; i++) {
-			const portion = i === n ? p.amount - base * (n - 1) : base;
-			const bm = addMonths(firstBill, i - 1);
-			put(bm, portion);
-			if (bm <= dueMonth) billed++;
-			else left += portion;
+		for (const x of list) {
+			if (x.month <= dueMonth) {
+				billed++;
+				if (n > 1) installment += x.amount;
+				else usage += x.amount;
+			} else if (n > 1) {
+				installLeft += x.amount;
+				left += x.amount;
+			}
 		}
 		const lastMonth = addMonths(firstBill, n - 1);
-		if (n > 1 && lastMonth >= dueMonth) {
+		if (n > 1 && lastMonth >= dueMonth)
 			installs.push({
 				id: p.id,
 				date: p.date,
@@ -1832,35 +1962,11 @@ function cardSchedule(
 				remainingAmount: left,
 				lastMonth
 			});
-		}
 	}
+	const adjust = adjustments.filter((r) => adjBucket(r) <= dueMonth).reduce((s, r) => s + r.amount, 0);
+	const adjustAll = adjustments.reduce((s, r) => s + r.amount, 0);
+	const owed = carry + bought + adjustAll - paid;
 
-	// 이미 결제한 금액은 가장 먼저 청구된 것부터 채운다
-	let rest = paid;
-	let credit = 0;
-	const schedule: CardScheduleItem[] = [];
-	for (const [month, value] of [...buckets.entries()].sort((x, y) => x[0].localeCompare(y[0]))) {
-		let amount = value;
-		if (rest > 0 && amount > 0) {
-			const cut = Math.min(rest, amount);
-			amount -= cut;
-			rest -= cut;
-		}
-		// 할인처럼 청구액보다 큰 마이너스 조정은 다음 청구에서 마저 깎는다
-		if (amount < 0) {
-			credit -= amount;
-			amount = 0;
-		} else if (credit > 0 && amount > 0) {
-			const use = Math.min(credit, amount);
-			amount -= use;
-			credit -= use;
-		}
-		if (amount !== 0) {
-			const { from, to } = periodOf(month, S, card.payDay);
-			schedule.push({ month, amount, from, to });
-		}
-	}
-	const owed = carry + bought + adjust - paid;
 	return {
 		plan: {
 			id: card.id,
@@ -1868,13 +1974,95 @@ function cardSchedule(
 			payDay: card.payDay,
 			cycleStart: S,
 			owed,
-			due: schedule.find((s) => s.month === dueMonth)?.amount ?? 0,
-			dueRaw: (buckets.get(dueMonth) ?? 0) - paid,
+			due: Math.max(0, schedule.find((s) => s.month === dueMonth)?.amount ?? 0),
+			dueRaw: pass2.raw.get(dueMonth) ?? -paid,
 			dueMonth,
+			overdue: dueMonth < nominal,
 			schedule: schedule.slice(0, 12)
 		},
-		installs
+		installs,
+		parts: { carry: a && a[0] <= dueMonth ? carry : 0, adjust, usage, installment, installLeft },
+		paid,
+		raw: pass2.raw,
+		// 월별 명세서 — 결제는 먼저 청구된 달부터 채운다(달을 합치지 않은 원래 청구 기준)
+		statements: pass1.items
+			.map(([month, remaining]) => {
+				const p = partsAt.get(month) ?? { usage: 0, installment: 0, carry: 0, adjust: 0 };
+				const billed = gross.get(month) ?? 0;
+				const paidHere = pass1.cutAt.get(month) ?? 0;
+				const left = Math.max(0, remaining);
+				const status: CardStatement['status'] =
+					billed > 0 && left === 0
+						? 'paid'
+						: month < nominal
+							? paidHere > 0
+								? 'partial'
+								: 'overdue'
+							: month === dueMonth
+								? paidHere > 0
+									? 'partial'
+									: 'current'
+								: 'upcoming';
+				return {
+					month,
+					payDate:
+						card.payDay === null ? null : `${month}-${pad2(Math.min(card.payDay, daysInMonthOf(month)))}`,
+					...periodOf(month, S, card.payDay),
+					...p,
+					billed,
+					paid: paidHere,
+					remaining: left,
+					status,
+					pastDue: month < nominal
+				};
+			})
+			.filter((s) => s.billed !== 0 || s.paid !== 0)
+			.reverse()
 	};
+}
+
+/** 카드별 월별 명세서와 결제 기록 (통장·카드 화면) */
+export function getCardBooks(): CardBook[] {
+	const L = loadLedger();
+	const today = dateKey(new Date());
+	const db = getDb();
+	return listPaymentMethods()
+		.filter((m) => m.kind === 'card')
+		.map((card) => {
+			const r = cardSchedule(L, card, today);
+			const payments = (
+				db
+					.prepare(
+						`SELECT p.id, p.date, p.amount, a.name AS account_name
+						   FROM card_payments p LEFT JOIN payment_methods a ON a.id = p.account_id
+						   WHERE p.card_id = ? ORDER BY p.date DESC, p.id DESC`
+					)
+					.all(card.id) as unknown as { id: number; date: string; amount: number; account_name: string | null }[]
+			).map((x) => ({ id: x.id, date: x.date, amount: x.amount, accountName: x.account_name ?? '삭제된 통장' }));
+			return {
+				cardId: card.id,
+				name: card.name,
+				payDay: card.payDay,
+				cycleStart: card.cycleStart,
+				owed: r.plan.owed,
+				dueMonth: r.plan.dueMonth,
+				statements: r.statements,
+				payments
+			};
+		});
+}
+
+/** 한 카드의 어느 결제 달 명세서 청구액 — 명세서 금액에 맞출 때의 기준. month 를 안 주면 이번 결제 달 */
+export function cardStatementBilled(
+	cardId: number,
+	asOf: string,
+	month: string | null
+): { month: string; billed: number } | null {
+	const card = listPaymentMethods().find((m) => m.id === cardId && m.kind === 'card');
+	if (!card) return null;
+	const r = cardSchedule(loadLedger(), card, asOf);
+	const target = month ?? r.plan.dueMonth;
+	return { month: target, billed: r.statements.find((s) => s.month === target)?.billed ?? 0 };
 }
 
 /** 통장·카드 현황, 앞으로의 카드대금 결제 일정, 진행 중인 할부 */
@@ -1905,11 +2093,20 @@ export function getAssets(): AssetsData {
 	const cardOwedTotal = cards.reduce((s, c) => s + c.owed, 0);
 
 	// 결제 일정: 달마다 카드별 금액과, 그것을 다 낸 뒤 남는 통장 합계(입금은 계산에 넣지 않는다)
-	const byMonth = new Map<string, { cardId: number; name: string; amount: number; payDay: number | null }[]>();
+	const byMonth = new Map<
+		string,
+		{ cardId: number; name: string; amount: number; payDay: number | null; overdue: boolean }[]
+	>();
 	for (const c of cards)
 		for (const s of c.schedule) {
 			const list = byMonth.get(s.month) ?? [];
-			list.push({ cardId: c.id, name: c.name, amount: s.amount, payDay: c.payDay });
+			list.push({
+				cardId: c.id,
+				name: c.name,
+				amount: s.amount,
+				payDay: c.payDay,
+				overdue: c.overdue && s.month === c.dueMonth
+			});
 			byMonth.set(s.month, list);
 		}
 	let running = accountTotal;
@@ -1952,7 +2149,10 @@ export function getTrend(endMonth: string, count = 12): TrendRow[] {
 		)
 		.all(from, to) as unknown as { mon: string; s: number }[];
 	const out = new Map<string, TrendRow>(
-		months.map((m) => [m, { month: m, income: 0, spend: 0, save: 0, fixed: 0, cardPaid: 0 }])
+		months.map((m) => [
+			m,
+			{ month: m, income: 0, spend: 0, save: 0, fixed: 0, cardPaid: 0, budget: null, budgetUsed: 0 }
+		])
 	);
 	for (const r of rows) {
 		const t = out.get(r.mon);
@@ -1968,7 +2168,55 @@ export function getTrend(endMonth: string, count = 12): TrendRow[] {
 		const t = out.get(r.mon);
 		if (t) t.cardPaid += r.s;
 	}
-	return months.map((m) => out.get(m)!);
+	return months.map((m) => {
+		const t = out.get(m)!;
+		const b = getMonthBudgetSetting(m);
+		if (b) {
+			t.budget = b.amount;
+			t.budgetUsed = t.spend - (b.excludeFixed ? t.fixed : 0);
+		}
+		return t;
+	});
+}
+
+/** 최근 count 달의 카드별 사용 금액(사용한 날 기준) */
+export function getCardTrend(endMonth: string, count = 12): SeriesTrend {
+	const months = Array.from({ length: count }, (_, i) => addMonths(endMonth, i - (count - 1)));
+	const cards = listPaymentMethods().filter((m) => m.kind === 'card');
+	const rows = getDb()
+		.prepare(
+			"SELECT method_id, substr(date, 1, 7) AS mon, SUM(amount) AS s FROM entries WHERE kind = 'spend' AND date BETWEEN ? AND ? AND method_id IN (SELECT id FROM payment_methods WHERE kind = 'card') GROUP BY method_id, mon"
+		)
+		.all(`${months[0]}-01`, `${endMonth}-31`) as unknown as { method_id: number; mon: string; s: number }[];
+	return {
+		months,
+		series: cards.map((c) => ({
+			key: String(c.id),
+			name: c.name,
+			values: months.map((m) => rows.find((r) => r.method_id === c.id && r.mon === m)?.s ?? 0)
+		}))
+	};
+}
+
+/** 최근 count 달의 소비·공과금 지출(분류의 성격 기준) */
+export function getNatureTrend(endMonth: string, count = 12): SeriesTrend {
+	const months = Array.from({ length: count }, (_, i) => addMonths(endMonth, i - (count - 1)));
+	const rows = getDb()
+		.prepare(
+			`SELECT substr(e.date, 1, 7) AS mon, COALESCE(c.nature, 'consume') AS nat, SUM(e.amount) AS s
+			   FROM entries e LEFT JOIN categories c ON c.kind = 'spend' AND c.name = e.category
+			   WHERE e.kind = 'spend' AND e.date BETWEEN ? AND ?
+			   GROUP BY mon, nat`
+		)
+		.all(`${months[0]}-01`, `${endMonth}-31`) as unknown as { mon: string; nat: Nature; s: number }[];
+	const pick = (nat: Nature) => months.map((m) => rows.find((r) => r.mon === m && r.nat === nat)?.s ?? 0);
+	return {
+		months,
+		series: [
+			{ key: 'consume', name: '소비', values: pick('consume') },
+			{ key: 'bill', name: '공과금', values: pick('bill') }
+		]
+	};
 }
 
 /** 한 해의 분류별 월 지출 */
@@ -2063,11 +2311,17 @@ export function exportTable(kind: ExportKind): string[][] {
 	}
 	if (kind === 'adjustments') {
 		const rows = db
-			.prepare('SELECT date, card_id, amount, memo FROM card_adjustments ORDER BY date, id')
-			.all() as unknown as { date: string; card_id: number; amount: number; memo: string }[];
+			.prepare('SELECT date, card_id, amount, memo, bill_month FROM card_adjustments ORDER BY date, id')
+			.all() as unknown as {
+			date: string;
+			card_id: number;
+			amount: number;
+			memo: string;
+			bill_month: string | null;
+		}[];
 		return [
-			['날짜', '카드', '조정 금액(+늘림 −줄임)', '메모'],
-			...rows.map((r) => [r.date, nm(r.card_id), String(r.amount), r.memo])
+			['날짜', '카드', '조정 금액(+늘림 −줄임)', '맞춘 명세서 달', '메모'],
+			...rows.map((r) => [r.date, nm(r.card_id), String(r.amount), r.bill_month ?? '', r.memo])
 		];
 	}
 	const rows = db
@@ -2357,7 +2611,7 @@ export function searchEntries(f: EntryFilter, limit = 300): EntrySearchResult {
 			db
 				.prepare(
 					`SELECT e.category AS name, e.kind AS kind, COUNT(*) AS n, SUM(e.amount) AS s
-					   FROM entries e ${clause} GROUP BY e.category, e.kind ORDER BY s DESC LIMIT 16`
+					   FROM entries e ${clause} GROUP BY e.category, e.kind ORDER BY s DESC LIMIT 60`
 				)
 				.all(...params) as unknown as { name: string; kind: Kind; n: number; s: number }[]
 		).map((c) => ({ name: c.name, kind: c.kind, count: c.n, sum: c.s }))

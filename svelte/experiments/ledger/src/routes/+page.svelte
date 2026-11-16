@@ -82,6 +82,7 @@
 		void data.selectedDate;
 		editBuf = null;
 		mode = 'entry';
+		budgetOpen = false;
 	});
 
 	/* 좁은 화면에서는 날짜를 누르면 기록 패널로 이동한다 */
@@ -116,6 +117,38 @@
 	const selectedBudget = $derived(formKind === 'spend' ? (budgetBy[formCategory] ?? null) : null);
 
 	/** 남은 날 기준 하루·이번 주 사용 가능액 — 이번 달에만 계산한다 */
+	/* ---------------- 이번 달 예산 ---------------- */
+	let budgetOpen = $state(false);
+	let budgetInput = $state('');
+	let budgetExcludeFixed = $state(false);
+	function openBudget() {
+		budgetInput = data.monthBudget ? num(data.monthBudget.amount) : '';
+		budgetExcludeFixed = data.monthBudget?.excludeFixed ?? false;
+		budgetOpen = true;
+	}
+	/** 예산 기준으로 남은 날 하루·이번 주에 쓸 수 있는 돈 */
+	const budgetPace = $derived.by(() => {
+		const b = data.monthBudget;
+		if (!b || !data.todayInMonth) return null;
+		const remainingDays = data.daysInMonth - todayDay + 1; // 오늘 포함
+		const unrecordedFixed = b.excludeFixed
+			? 0
+			: data.fixedDefs
+					.filter((d) => !data.recordedFixedIds.includes(d.id))
+					.reduce((sum, d) => sum + d.amount, 0);
+		const available = b.left - unrecordedFixed;
+		const daily = Math.floor(Math.max(0, available) / remainingDays);
+		const weekday = new Date(`${data.today}T00:00:00`).getDay();
+		const weekDaysLeft = Math.min(7 - weekday, remainingDays); // 오늘부터 토요일까지
+		return { remainingDays, unrecordedFixed, available, daily, weekDaysLeft };
+	});
+	/** 하루 예산(예산 ÷ 그 달 날수) — 이보다 많이 쓴 날은 달력에서 빨갛게 */
+	const dailyBudget = $derived(
+		data.monthBudget ? Math.round(data.monthBudget.amount / data.daysInMonth) : null
+	);
+	const overDay = (c: DayCell) =>
+		dailyBudget !== null && c.spend - (data.monthBudget?.excludeFixed ? c.fixed : 0) > dailyBudget;
+
 	const pace = $derived.by(() => {
 		if (!data.todayInMonth || data.balance === null) return null;
 		const remainingDays = data.daysInMonth - todayDay + 1; // 오늘 포함
@@ -243,6 +276,12 @@
 			const date = `${c.bill.nextMonth}-${pad2(Math.min(c.payDay, daysInMonthOf(c.bill.nextMonth)))}`;
 			if (date <= endKey && !list.some((x) => x.kind === 'card' && x.date === date && x.label === c.name))
 				list.push({ date, label: c.name, amount: c.bill.next, kind: 'card', dday: dday(date) });
+		}
+		// 결제일이 지났는데 아직 다 내지 않은 카드대금
+		for (const c of data.cardDebts) {
+			if (!c.bill.overdue || c.bill.due <= 0 || c.payDay === null) continue;
+			const date = `${c.bill.month}-${pad2(Math.min(c.payDay, daysInMonthOf(c.bill.month)))}`;
+			list.push({ date, label: c.name, amount: c.bill.due, kind: 'card', dday: dday(date) });
 		}
 		return list.sort((x, y) => x.date.localeCompare(y.date) || x.label.localeCompare(y.label));
 	});
@@ -459,7 +498,7 @@ formInstallments = '1';
 						> 남아요
 					</p>
 				{/if}
-				{#if pace}
+				{#if pace && !data.monthBudget}
 					<div class="mt-3 rounded-xl bg-surface-2 px-3 py-2.5 text-[12.5px]">
 						{#if pace.available < 0}
 							<p class="tnum font-semibold text-danger">
@@ -467,9 +506,9 @@ formInstallments = '1';
 							</p>
 						{:else}
 							<p class="tnum">
-								<span class="text-mute">하루</span>
+								<span class="text-mute">남은 돈으로 하루</span>
 								<span class="font-num text-[15px] font-bold">{num(Math.max(0, pace.daily))}원</span>
-								<span class="text-mute"> · 이번 주 남은 {pace.weekDaysLeft}일 동안</span>
+								<span class="text-mute"> · 이번 주(오늘~토) {pace.weekDaysLeft}일 동안</span>
 								<span class="font-num text-[15px] font-bold"
 									>{num(Math.max(0, pace.daily) * pace.weekDaysLeft)}원</span
 								>
@@ -487,7 +526,7 @@ formInstallments = '1';
 				<p class="mt-1 font-num text-[30px] leading-none font-semibold text-faint">—</p>
 				<p class="mt-2 max-w-sm text-[13px] leading-relaxed text-mute">
 					{#if data.accountBalances.length === 0}
-						등록된 통장이 없어요. 관리에서 통장을 추가한 뒤 통장별 잔액을 기록해 주세요.
+						등록된 통장이 없어요. 설정에서 통장을 추가한 뒤 통장별 잔액을 기록해 주세요.
 					{:else}
 						통장마다 지금 얼마 있는지 한 번만 기록하면, 다음 달부터는 자동으로 이어져요.
 					{/if}
@@ -498,6 +537,144 @@ formInstallments = '1';
 					</div>
 				{/if}
 			{/if}
+			<!-- 이번 달 예산 -->
+			<div class="mt-4 border-t border-line pt-4">
+				{#if budgetOpen}
+					<form
+						method="POST"
+						action={act('setMonthBudget')}
+						use:enhance={() => {
+							return async ({ result, update }) => {
+								await update({ reset: false });
+								if (result.type === 'success') budgetOpen = false;
+							};
+						}}
+						class="space-y-2.5"
+					>
+						<input type="hidden" name="month" value={data.month} />
+						<label class="block">
+							<span class="eyebrow mb-1 block">{data.monthLabel} 예산 — 이번 달에 쓸 돈</span>
+							<span class="relative block">
+								<input
+									name="amount"
+									bind:value={budgetInput}
+									oninput={() => (budgetInput = money(budgetInput))}
+									inputmode="numeric"
+									autocomplete="off"
+									placeholder="예: 1,500,000"
+									class="input pr-8 text-right font-num text-[18px] font-semibold tabular-nums"
+									aria-label="이번 달 예산"
+								/>
+								<span
+									class="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-[12px] text-mute"
+									>원</span
+								>
+							</span>
+						</label>
+						<label class="flex items-start gap-2 text-[12.5px]">
+							<input type="checkbox" name="excludeFixed" bind:checked={budgetExcludeFixed} class="mt-0.5" />
+							<span>
+								고정지출은 예산에서 빼고 계산
+								<span class="block text-[11.5px] text-mute">월세·구독료 같은 고정지출 말고 생활비만 관리할 때</span>
+							</span>
+						</label>
+						<p class="text-[11.5px] leading-relaxed text-mute">
+							정한 예산은 다음 달에도 그대로 이어져요. 다른 달에서 바꾸면 그 달부터 바뀌어요.
+						</p>
+						{#if msgOf('setMonthBudget')}<p class="msg-error">{msgOf('setMonthBudget')}</p>{/if}
+						<!-- Enter 로 제출하면 첫 번째 제출 버튼이 눌리므로 '저장'을 맨 앞에 두고 화면에서만 뒤로 보낸다 -->
+						<div class="flex flex-wrap justify-end gap-1.5">
+							<button class="btn btn-sm order-last">저장</button>
+							{#if data.monthBudget}
+								<button name="clear" value="1" class="btn-ghost order-first mr-auto !text-danger"
+									>이 달부터 예산 없애기</button
+								>
+							{/if}
+							<button type="button" class="btn-ghost" onclick={() => (budgetOpen = false)}>취소</button>
+						</div>
+					</form>
+				{:else if data.monthBudget}
+					{@const b = data.monthBudget}
+					<div class="flex items-center justify-between gap-2">
+						<h3 class="eyebrow">
+							이번 달 예산{b.excludeFixed ? ' · 고정지출 제외' : ''}
+						</h3>
+						<button class="btn-ghost" onclick={openBudget}><Icon name="edit" size={12} /> 예산</button>
+					</div>
+					<p class="tnum mt-1 flex flex-wrap items-baseline gap-x-1.5">
+						<span class="font-num text-[22px] font-semibold {b.level === 'over' ? 'text-danger' : ''}"
+							>{num(b.used)}</span
+						>
+						<span class="text-[13px] text-mute">/ {num(b.amount)}원 · {b.pct}%</span>
+					</p>
+					<div class="relative mt-2 h-2.5 overflow-hidden rounded-full bg-surface-2" role="img" aria-label="예산의 {b.pct}% 사용">
+						<div
+							class="h-full rounded-full {b.level === 'over'
+								? 'bg-danger'
+								: b.level === 'warn'
+									? 'bg-brand'
+									: 'bg-income'}"
+							style="width: {Math.min(100, b.pct)}%"
+						></div>
+						{#if data.todayInMonth}
+							<!-- 오늘까지 날짜 비율만큼의 위치 -->
+							<span
+								class="absolute top-0 h-full w-0.5 bg-ink/70"
+								style="left: {Math.min(100, (b.ideal / b.amount) * 100)}%"
+								title="오늘까지 적정 사용액"
+							></span>
+						{/if}
+					</div>
+					<p class="tnum mt-1.5 text-[12px] {b.left < 0 ? 'font-semibold text-danger' : 'text-mute'}">
+						{#if b.left >= 0}
+							{num(b.left)}원 남았어요
+						{:else}
+							예산을 {num(-b.left)}원 넘었어요
+						{/if}
+						{#if data.todayInMonth}
+							· 오늘까지 적정 {num(b.ideal)}원 —
+							{#if b.used <= b.ideal}
+								<span class="font-semibold text-income">{num(b.ideal - b.used)}원 아끼는 중</span>
+							{:else}
+								<span class="font-semibold text-danger">{num(b.used - b.ideal)}원 더 썼어요</span>
+							{/if}
+						{/if}
+					</p>
+					{#if budgetPace}
+						<div class="mt-3 rounded-xl bg-surface-2 px-3 py-2.5 text-[12.5px]">
+							{#if budgetPace.available <= 0}
+								<p class="tnum font-semibold text-danger">이번 달 예산을 다 썼어요</p>
+							{:else}
+								<p class="tnum">
+									<span class="text-mute">예산 안에서 하루</span>
+									<span class="font-num text-[15px] font-bold">{num(budgetPace.daily)}원</span>
+									<span class="text-mute"> · 이번 주(오늘~토) {budgetPace.weekDaysLeft}일 동안</span>
+									<span class="font-num text-[15px] font-bold">{num(budgetPace.daily * budgetPace.weekDaysLeft)}원</span>
+								</p>
+							{/if}
+							<p class="tnum mt-0.5 text-[11.5px] text-mute">
+								남은 {budgetPace.remainingDays}일(오늘 포함)
+								{#if budgetPace.unrecordedFixed > 0}
+									· 아직 기록하지 않은 고정지출 {num(budgetPace.unrecordedFixed)}원 미리 뺌
+								{/if}
+								{#if pace && pace.available > 0}
+									· 남은 돈 기준이면 하루 {num(Math.max(0, pace.daily))}원
+								{/if}
+							</p>
+						</div>
+					{/if}
+				{:else}
+					<div
+						class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-line-strong px-3.5 py-3"
+					>
+						<p class="min-w-0 flex-1 text-[12.5px] leading-relaxed text-mute">
+							이번 달에 <b class="text-ink">이만큼만 쓰겠다</b>는 예산을 정하면, 하루에 쓸 돈을 남은 돈이
+							아니라 예산 기준으로 알려 드려요.
+						</p>
+						<button class="btn btn-sm btn-brand shrink-0" onclick={openBudget}>예산 정하기</button>
+					</div>
+				{/if}
+			</div>
 		</div>
 
 		<!-- 입금 -->
@@ -559,7 +736,7 @@ formInstallments = '1';
 					<p class="text-[13px] font-semibold">고정지출 {data.fixedDefs.length}건</p>
 					<p class="text-[12px] text-mute">
 						{data.fixedDefs.length === 0
-							? '관리 화면에서 매달 나가는 돈을 등록해 보세요.'
+							? '설정에서 매달 나가는 돈을 등록해 보세요.'
 							: '지정일이 지난 항목은 모두 기록했어요.'}
 					</p>
 				{/if}
@@ -737,7 +914,9 @@ formInstallments = '1';
 								<!-- 그날 합계 -->
 								<span class="mt-auto pt-1 text-right font-num leading-tight tabular-nums">
 									{#if cell.spend > 0}
-										<span class="block truncate text-[10.5px] font-bold sm:text-[13px]"
+										<span
+											class="block truncate text-[10.5px] font-bold sm:text-[13px] {overDay(cell) ? 'text-danger' : ''}"
+											title={overDay(cell) ? `하루 예산 ${num(dailyBudget ?? 0)}원을 넘었어요` : undefined}
 											>-{compact(cell.spend)}</span
 										>
 									{/if}
@@ -785,6 +964,9 @@ formInstallments = '1';
 					></span>
 					많이 쓴 날일수록 진해요
 				</span>
+				{#if dailyBudget !== null}
+					<span class="text-danger">하루 예산 {num(dailyBudget)}원을 넘은 날은 빨간 금액</span>
+				{/if}
 				<span class="flex items-center gap-1.5">
 					<span class="h-1.5 w-1.5 rounded-[2px] border border-ink/60"></span> 고정지출
 				</span>
@@ -1092,7 +1274,7 @@ formInstallments = '1';
 						{/if}
 					{:else if formKind === 'income'}
 							{#if accounts.length === 0}
-								<p class="msg-error">관리 화면에서 통장을 먼저 등록하면 입금될 통장을 고를 수 있어요.</p>
+								<p class="msg-error">설정에서 통장을 먼저 등록하면 입금될 통장을 고를 수 있어요.</p>
 							{:else}
 								<label class="block">
 									<span class="eyebrow mb-1 block">어느 통장으로 들어왔나요?</span>
@@ -1106,7 +1288,7 @@ formInstallments = '1';
 						{:else if formKind === 'save'}
 						{#if data.savingsGoals.length === 0}
 							<p class="msg-error">
-								저축은 목표를 정해야 기록할 수 있어요. 관리 화면에서 저축 목표를 먼저 만들어 주세요.
+								저축은 목표를 정해야 기록할 수 있어요. 설정에서 저축 목표를 먼저 만들어 주세요.
 							</p>
 						{:else}
 							{#if accounts.length > 0}
@@ -1404,9 +1586,12 @@ formInstallments = '1';
 						<span class="min-w-0 flex-1">
 							<span class="block truncate text-[13.5px] font-semibold">{u.label}</span>
 							<span class="block text-[11.5px] text-mute">
-								{u.kind === 'card' ? '카드대금 결제' : '고정지출'} · {u.dday === 0
-									? '오늘'
-									: `${u.dday}일 남음`}
+								{u.kind === 'card' ? '카드대금 결제' : '고정지출'} ·
+								{#if u.dday < 0}
+									<b class="text-danger">결제일 {-u.dday}일 지남</b>
+								{:else}
+									{u.dday === 0 ? '오늘' : `${u.dday}일 남음`}
+								{/if}
 							</span>
 						</span>
 						<span class="tnum font-num text-[14px] font-semibold">{num(u.amount)}원</span>

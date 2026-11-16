@@ -306,6 +306,22 @@
 	<div class="space-y-4">
 		<!-- ── 분류 ────────────────────────────── -->
 		{#if tab === 'categories'}
+		<section class="card flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5" aria-label="월 전체 예산">
+			<div class="min-w-0">
+				<h2 class="card-title">월 전체 예산</h2>
+				<p class="tnum mt-0.5 text-[12.5px] text-mute">
+					{#if data.monthBudget}
+						{data.monthLabel}: {num(data.monthBudget.amount)}원{data.monthBudget.excludeFixed
+							? ' (고정지출 제외)'
+							: ''} · 지금 {num(data.monthBudget.used)}원 사용 ({data.monthBudget.pct}%)
+					{:else}
+						아직 정하지 않았어요. 정하면 하루에 쓸 돈을 예산 기준으로 알려 드려요.
+					{/if}
+				</p>
+				<p class="mt-0.5 text-[11.5px] text-faint">분류별 예산은 아래 분류 목록에서 정해요.</p>
+			</div>
+			<a class="btn-ghost" href={resolve(`/?m=${data.month}`)}>달력에서 정하기</a>
+		</section>
 		<section class="card p-4 sm:p-5" aria-label="분류">
 			<header class="flex flex-wrap items-center justify-between gap-2">
 				<h2 class="card-title">분류</h2>

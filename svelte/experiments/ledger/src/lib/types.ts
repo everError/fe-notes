@@ -126,8 +126,10 @@ export interface CardPayment {
 
 /** 카드 청구 현황 — 결제일 기준으로 이번에 낼 돈과 그 뒤에 낼 돈 */
 export interface CardBill {
-	month: string; // 다음 결제가 있는 달
+	month: string; // 이번 결제 달(결제일이 지났는데 남은 청구가 있으면 그 달)
 	payDay: number | null;
+	overdue: boolean; // 결제일이 지났는데 아직 다 내지 않은 청구
+	nextRaw: number; // 다음 결제에 아직 남은 금액 — 명세서 금액에 맞출 때의 기준
 	periodFrom: string; // 이번 결제에 청구되는 이용기간 (YYYY-MM-DD)
 	periodTo: string;
 	nextMonth: string; // 그다음 결제가 있는 달
@@ -179,6 +181,18 @@ export interface Transfer {
 	amount: number;
 }
 
+/** 한 달 예산 — "이번 달은 이만큼만 쓰겠다" */
+export interface MonthBudget {
+	amount: number;
+	excludeFixed: boolean; // 고정지출은 예산에서 빼고 계산
+	fromMonth: string; // 이 금액을 정한 달(그 뒤로 바꾸기 전까지 이어진다)
+	used: number; // 이 달에 예산에서 쓴 돈
+	left: number; // 남은 예산(넘으면 음수)
+	pct: number; // 사용률(%)
+	ideal: number; // 오늘까지 날짜 비율만큼 썼다면 쓸 돈
+	level: 'ok' | 'warn' | 'over';
+}
+
 export interface MonthData {
 	month: string; // YYYY-MM
 	monthLabel: string; // 2026년 11월
@@ -212,6 +226,7 @@ export interface MonthData {
 	compare: MonthCompare;
 	prevBalance: number | null; // 지난달 마감 잔액(지난달 시작금액이 없으면 null)
 	monthSavePlan: number; // 보고 있는 달에 모아야 할 저축 합계(목표별 필요액의 합)
+	monthBudget: MonthBudget | null; // 이번 달에 쓰기로 정한 돈(없으면 null)
 	selectedDay: number;
 	selectedDate: string;
 	selectedEntries: Entry[];
@@ -235,7 +250,37 @@ export interface CardPlan {
 	due: number; // 다음 결제일에 낼 금액
 	dueRaw: number; // 미리 낸 금액까지 그대로 뺀 값(0보다 작으면 미리 낸 금액이 더 있다는 뜻)
 	dueMonth: string;
+	overdue: boolean; // 결제일이 지났는데 아직 다 내지 않은 청구가 이번 결제
 	schedule: CardScheduleItem[]; // 앞으로의 청구 일정
+}
+
+/** 카드 한 달치 명세서 */
+export interface CardStatement {
+	month: string; // 결제하는 달
+	payDate: string | null; // 결제일(정하지 않았으면 null)
+	from: string; // 이용기간
+	to: string;
+	usage: number; // 일시불 사용
+	installment: number; // 할부 납입분
+	carry: number; // 기록해 둔 미결제(이월)
+	adjust: number; // 명세서에 맞춘 조정
+	billed: number; // 청구액 = 사용 + 할부 + 이월 + 조정
+	paid: number; // 이 청구에 채워진 결제액(먼저 청구된 달부터)
+	remaining: number; // 남은 금액
+	status: 'paid' | 'partial' | 'overdue' | 'current' | 'upcoming';
+	pastDue: boolean; // 결제일이 지났다
+}
+
+/** 카드 한 장의 명세서 묶음 */
+export interface CardBook {
+	cardId: number;
+	name: string;
+	payDay: number | null;
+	cycleStart: number;
+	owed: number;
+	dueMonth: string;
+	statements: CardStatement[]; // 최근 달부터
+	payments: { id: number; date: string; amount: number; accountName: string }[];
 }
 
 /** 진행 중인 할부 */
@@ -265,7 +310,7 @@ export interface AssetsData {
 	timeline: {
 		month: string;
 		total: number;
-		items: { cardId: number; name: string; amount: number; payDay: number | null }[];
+		items: { cardId: number; name: string; amount: number; payDay: number | null; overdue: boolean }[];
 		after: number; // 그 달까지 카드대금을 모두 낸 뒤 남는 통장 합계
 	}[];
 }
@@ -277,6 +322,14 @@ export interface TrendRow {
 	save: number;
 	fixed: number;
 	cardPaid: number;
+	budget: number | null; // 그 달 예산
+	budgetUsed: number; // 예산에서 쓴 돈(고정지출 제외 설정이면 빼고)
+}
+
+/** 달별 추이 — 계열마다 달 순서대로 값 */
+export interface SeriesTrend {
+	months: string[];
+	series: { key: string; name: string; values: number[] }[];
 }
 
 export interface CategoryYear {

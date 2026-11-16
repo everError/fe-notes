@@ -25,6 +25,18 @@
 		new Set(data.categories.filter((c) => c.kind === 'spend' && c.nature === 'bill').map((c) => c.name))
 	);
 
+	/** 요약 칸의 세부 — 종류별 건수, 공과금/소비, 건당 평균, 기간 */
+	const countOf = (k: 'spend' | 'income' | 'save') =>
+		r.byCategory.filter((c) => c.kind === k).reduce((sum, c) => sum + c.count, 0);
+	const spendCount = $derived(countOf('spend'));
+	const billSpend = $derived(
+		r.byCategory.filter((c) => c.kind === 'spend' && billCats.has(c.name)).reduce((sum, c) => sum + c.sum, 0)
+	);
+	const topSpend = $derived(r.byCategory.find((c) => c.kind === 'spend') ?? null);
+	const periodText = $derived(
+		f.from && f.to ? `${f.from.slice(5).replace('-', '/')} ~ ${f.to.slice(5).replace('-', '/')}` : f.from ? `${f.from} 이후` : f.to ? `${f.to}까지` : '전체 기간'
+	);
+
 	const colorOf = (e: Entry) =>
 		e.kind === 'income'
 			? INCOME_COLOR
@@ -399,41 +411,51 @@
 	<section class="grid grid-cols-2 gap-3 lg:grid-cols-6" aria-label="검색 결과 요약">
 		<div class="card p-4">
 			<h2 class="eyebrow">찾은 내역</h2>
-			<p class="mt-2 font-num text-[22px] leading-none font-semibold tabular-nums">
-				{num(r.count)}건
-			</p>
+			<p class="mt-2 font-num text-[22px] leading-none font-semibold tabular-nums">{num(r.count)}건</p>
+			<p class="tnum mt-1.5 text-[11.5px] text-mute">{periodText}</p>
+			{#if r.count > r.rows.length}<p class="text-[11px] text-faint">목록은 {num(r.rows.length)}건까지</p>{/if}
 		</div>
 		<div class="card p-4">
-			<h2 class="eyebrow">입금</h2>
-			<p class="mt-2 font-num text-[22px] leading-none font-semibold text-income tabular-nums">
-				+{num(r.income)}
+			<h2 class="eyebrow flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-income"></span> 입금</h2>
+			<p class="mt-2 font-num text-[22px] leading-none font-semibold text-income tabular-nums">+{num(r.income)}</p>
+			<p class="tnum mt-1.5 text-[11.5px] text-mute">{num(countOf('income'))}건</p>
+		</div>
+		<div class="card col-span-2 p-4 lg:col-span-1">
+			<h2 class="eyebrow flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-ink"></span> 지출</h2>
+			<p class="mt-2 font-num text-[22px] leading-none font-semibold tabular-nums">-{num(r.spend)}</p>
+			<p class="tnum mt-1.5 text-[11.5px] text-mute">
+				{num(spendCount)}건{spendCount ? ` · 건당 ${num(Math.round(r.spend / spendCount))}원` : ''}
 			</p>
+			{#if r.spend > 0}
+				<div class="mt-2 flex h-1.5 overflow-hidden rounded-full bg-surface-2" role="img" aria-label="소비와 공과금 비율">
+					<span class="h-full" style="width: {((r.spend - billSpend) / r.spend) * 100}%; background: #2a78d6"></span>
+					{#if billSpend > 0}<span class="h-full border-l-2 border-surface" style="width: {(billSpend / r.spend) * 100}%; background: #eb6834"></span>{/if}
+				</div>
+				<p class="tnum mt-1 flex justify-between gap-2 text-[11px] text-mute">
+					<span>소비 {num(r.spend - billSpend)}</span>
+					<span>공과금 {num(billSpend)}</span>
+				</p>
+			{/if}
 		</div>
 		<div class="card p-4">
-			<h2 class="eyebrow">지출</h2>
-			<p class="mt-2 font-num text-[22px] leading-none font-semibold tabular-nums">
-				-{num(r.spend)}
-			</p>
-		</div>
-		<div class="card p-4">
-			<h2 class="eyebrow">저축</h2>
-			<p class="mt-2 font-num text-[22px] leading-none font-semibold text-save tabular-nums">
-				{num(r.save)}
-			</p>
+			<h2 class="eyebrow flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-save"></span> 저축</h2>
+			<p class="mt-2 font-num text-[22px] leading-none font-semibold text-save tabular-nums">{num(r.save)}</p>
+			<p class="tnum mt-1.5 text-[11.5px] text-mute">{num(countOf('save'))}건</p>
 		</div>
 		<div class="card p-4">
 			<h2 class="eyebrow">카드대금 결제</h2>
-			<p class="mt-2 font-num text-[22px] leading-none font-semibold tabular-nums">
-				{num(data.paidTotal)}
-			</p>
+			<p class="mt-2 font-num text-[22px] leading-none font-semibold tabular-nums">{num(data.paidTotal)}</p>
 			<p class="tnum mt-1.5 text-[11.5px] text-mute">{num(data.payments.length)}건</p>
 		</div>
 		<div class="card p-4">
-			<h2 class="eyebrow">송금</h2>
-			<p class="mt-2 font-num text-[22px] leading-none font-semibold tabular-nums">
-				{num(data.transferTotal)}
-			</p>
-			<p class="tnum mt-1.5 text-[11.5px] text-mute">{num(data.transfers.length)}건</p>
+			<h2 class="eyebrow">송금 · 가장 많은 분류</h2>
+			<p class="mt-2 font-num text-[22px] leading-none font-semibold tabular-nums">{num(data.transferTotal)}</p>
+			<p class="tnum mt-1.5 text-[11.5px] text-mute">송금 {num(data.transfers.length)}건</p>
+			{#if topSpend}
+				<p class="mt-1 truncate text-[11.5px] text-mute">
+					지출 1위 <b class="text-ink">{topSpend.name}</b> {num(topSpend.sum)}
+				</p>
+			{/if}
 		</div>
 	</section>
 
@@ -444,7 +466,7 @@
 				<span class="font-normal text-faint">· 누르면 그 분류만 보고, 다시 누르면 풀려요</span>
 			</h2>
 			<div class="flex flex-wrap gap-1.5">
-				{#each r.byCategory as c (c.name + c.kind)}
+				{#each r.byCategory.slice(0, 16) as c (c.name + c.kind)}
 					<a
 						class="chip"
 						href={resolve(catHref(c.name) as `/entries?${string}`)}

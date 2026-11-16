@@ -14,12 +14,14 @@
 		data,
 		form,
 		act,
-		startEditing = false
+		startEditing = false,
+		onStatements
 	}: {
 		data: MonthData;
 		form: unknown;
 		act: (name: string) => string;
 		startEditing?: boolean;
+		onStatements?: (cardId: number) => void; // 카드의 월별 명세서로 이동
 	} = $props();
 
 	const msgOf = (where: string) => {
@@ -30,9 +32,7 @@
 	let startOpen = $state(false);
 	let balInputs = $state<Record<number, string>>({});
 	let payCardId = $state<number | null>(null);
-	let adjCardId = $state<number | null>(null); // 금액 맞추기 폼이 열린 카드
-	let adjTarget = $state(''); // 명세서에 찍힌 이번 결제 금액
-	let adjMemo = $state('');
+	
 	let payAmount = $state('');
 	let payAccountId = $state('');
 
@@ -42,7 +42,6 @@
 		if (data.month === shownMonth) return;
 		shownMonth = data.month;
 		payCardId = null;
-		adjCardId = null;
 		startOpen = false;
 	});
 
@@ -58,19 +57,9 @@
 		startOpen = true;
 	}
 
-	function openAdj(c: { id: number; bill: { dueRaw: number } }) {
-		adjCardId = adjCardId === c.id ? null : c.id;
-		payCardId = null;
-		adjTarget = num(Math.max(0, c.bill.dueRaw));
-		adjMemo = '';
-	}
-
-	const adjValue = $derived(adjTarget.trim() === '' ? null : Number(adjTarget.replace(/[^d]/g, '')));
-
 	/** 카드대금 결제 폼 열기 — 금액은 이번 결제 예정액(없으면 전체 미결제)으로 채워 둔다 */
 	function openPay(c: { id: number; owed: number; bill: { due: number } }) {
 		payCardId = payCardId === c.id ? null : c.id;
-		adjCardId = null;
 		const amount = c.bill.due > 0 ? c.bill.due : c.owed;
 		payAmount = amount > 0 ? num(amount) : '';
 		payAccountId = String(data.accountBalances[0]?.id ?? '');
@@ -110,7 +99,7 @@
 
 	/** 숫자만 남기고 천 단위 쉼표를 붙인다 */
 	const money = (raw: string) => {
-		const digits = raw.replace(/[^d]/g, '');
+		const digits = raw.replace(/[^\d]/g, '');
 		return digits ? num(Number(digits)) : '';
 	};
 </script>
@@ -231,8 +220,10 @@
 			<ol class="mt-3 divide-y divide-line rounded-xl border border-line">
 				{#each payPlan as p (p.c.id)}
 					<li class="flex items-center gap-3 px-3.5 py-2.5 text-[13px]">
-						<span class="pill shrink-0 bg-brand-soft text-brand">
-							{Number(p.c.bill.month.slice(5))}월{p.c.payDay ? ` ${p.c.payDay}일` : ''}
+						<span class="pill shrink-0 {p.c.bill.overdue ? 'bg-danger text-white' : 'bg-brand-soft text-brand'}">
+							{Number(p.c.bill.month.slice(5))}월{p.c.payDay ? ` ${p.c.payDay}일` : ''}{p.c.bill.overdue
+								? ' · 지남'
+								: ''}
 						</span>
 						<span class="min-w-0 flex-1 truncate font-semibold">{p.c.name}</span>
 						<span class="tnum font-num font-semibold">{num(p.c.bill.due)}원</span>
@@ -353,7 +344,7 @@
 									</p>
 								</div>
 								<div class="flex shrink-0 gap-1.5">
-									<button class="btn-ghost" onclick={() => openAdj(c)}>금액 맞추기</button>
+									<button class="btn-ghost" onclick={() => onStatements?.(c.id)}>명세서</button>
 									<button
 										class="btn-ghost"
 										disabled={c.owed <= 0 || data.accountBalances.length === 0}
@@ -370,6 +361,7 @@
 									<div class="flex items-baseline justify-between gap-2">
 										<p class="text-[12px] font-bold text-brand">
 											이번 결제 · {Number(c.bill.month.slice(5))}월{c.payDay ? ` ${c.payDay}일` : ''}
+											{#if c.bill.overdue}<span class="pill ml-1 bg-danger text-white">결제일 지남</span>{/if}
 										</p>
 										<p class="tnum font-num text-[21px] leading-none font-semibold">
 											{num(c.bill.due)}<span class="ml-0.5 text-[12px] font-normal text-mute">원</span>
@@ -435,81 +427,6 @@
 									</span>
 								{/if}
 							</div>
-
-							<!-- 맞추기 폼 -->
-							{#if adjCardId === c.id}
-								<form
-									method="POST"
-									action={act('adjustCard')}
-									use:enhance={() => {
-										return async ({ result, update }) => {
-											await update({ reset: false });
-											if (result.type === 'success') adjCardId = null;
-										};
-									}}
-									class="mx-3.5 mt-3 space-y-2 rounded-lg border border-line bg-surface-2 p-3"
-								>
-									<input type="hidden" name="cardId" value={c.id} />
-									<input type="hidden" name="date" value={payDate} />
-									<p class="text-[12px] leading-relaxed text-mute">
-										카드사 명세서에 찍힌 <b class="text-ink">이번 결제 금액</b>을 그대로 입력하세요. 지금 계산된
-										금액과의 차이를 알아서 맞춰 드려요.
-									</p>
-									<label class="block">
-										<span class="eyebrow mb-1 block">명세서 금액</span>
-										<span class="relative block">
-											<input
-												name="target"
-												bind:value={adjTarget}
-												oninput={() => (adjTarget = money(adjTarget))}
-												inputmode="numeric"
-												autocomplete="off"
-												class="input pr-8 text-right font-num text-[17px] font-semibold tabular-nums"
-												aria-label="명세서에 찍힌 이번 결제 금액"
-											/>
-											<span
-												class="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-[12px] text-mute"
-												>원</span
-											>
-										</span>
-									</label>
-									{#if adjValue !== null}
-										{@const diff = adjValue - c.bill.dueRaw}
-										<div
-											class="tnum flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-[12.5px] {diff >
-											0
-												? 'bg-danger-soft text-danger'
-												: diff < 0
-													? 'bg-income-soft text-income'
-													: 'bg-surface text-mute'}"
-										>
-											<span>지금 {num(Math.max(0, c.bill.dueRaw))}원 → {num(adjValue)}원</span>
-											<b class="font-num">
-												{diff === 0 ? '차이 없음' : `${signed(diff)}원 ${diff > 0 ? '늘어요' : '줄어요'}`}
-											</b>
-										</div>
-									{/if}
-									<input
-										name="memo"
-										bind:value={adjMemo}
-										placeholder="메모 (선택 · 예: 누락 결제, 할인)"
-										class="input"
-										aria-label="메모"
-									/>
-									{#if c.bill.dueRaw < 0}
-										<p class="text-[11.5px] leading-relaxed text-mute">
-											미리 낸 {num(-c.bill.dueRaw)}원이 있어서, 그만큼 더 늘려서 맞춰요.
-										</p>
-									{/if}
-									{#if msgOf('adjustCard')}<p class="msg-error">{msgOf('adjustCard')}</p>{/if}
-									<div class="flex justify-end gap-1.5">
-										<button type="button" class="btn-ghost" onclick={() => (adjCardId = null)}>취소</button>
-										<button class="btn btn-sm" disabled={adjValue === null || adjValue === c.bill.dueRaw}>
-											이 금액으로 맞추기
-										</button>
-									</div>
-								</form>
-							{/if}
 
 							<!-- 결제 폼 -->
 							{#if payCardId === c.id}
