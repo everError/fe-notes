@@ -126,22 +126,6 @@
 		budgetExcludeFixed = data.monthBudget?.excludeFixed ?? false;
 		budgetOpen = true;
 	}
-	/** 예산 기준으로 남은 날 하루·이번 주에 쓸 수 있는 돈 */
-	const budgetPace = $derived.by(() => {
-		const b = data.monthBudget;
-		if (!b || !data.todayInMonth) return null;
-		const remainingDays = data.daysInMonth - todayDay + 1; // 오늘 포함
-		const unrecordedFixed = b.excludeFixed
-			? 0
-			: data.fixedDefs
-					.filter((d) => !data.recordedFixedIds.includes(d.id))
-					.reduce((sum, d) => sum + d.amount, 0);
-		const available = b.left - unrecordedFixed;
-		const daily = Math.floor(Math.max(0, available) / remainingDays);
-		const weekday = new Date(`${data.today}T00:00:00`).getDay();
-		const weekDaysLeft = Math.min(7 - weekday, remainingDays); // 오늘부터 토요일까지
-		return { remainingDays, unrecordedFixed, available, daily, weekDaysLeft };
-	});
 	/** 하루 예산(예산 ÷ 그 달 날수) — 이보다 많이 쓴 날은 달력에서 빨갛게 */
 	const dailyBudget = $derived(
 		data.monthBudget ? Math.round(data.monthBudget.amount / data.daysInMonth) : null
@@ -149,18 +133,73 @@
 	const overDay = (c: DayCell) =>
 		dailyBudget !== null && c.spend - (data.monthBudget?.excludeFixed ? c.fixed : 0) > dailyBudget;
 
-	const pace = $derived.by(() => {
-		if (!data.todayInMonth || data.balance === null) return null;
-		const remainingDays = data.daysInMonth - todayDay + 1; // 오늘 포함
-		const unrecordedFixed = data.fixedDefs
-			.filter((d) => !data.recordedFixedIds.includes(d.id))
+	/**
+	 * 이번 달 더 쓸 수 있는 돈 — 공과금을 먼저 빼고, 예산 기준과 통장 기준 두 가지로 계산한다.
+	 *  공과금 = 지난달 공과금과 이번 달 공과금(이미 낸 것 + 앞으로 낼 고정 공과금) 중 큰 값
+	 *  예산 기준: 예산 − 공과금 − 이번 달 소비 − 앞으로 나갈 고정지출(소비)
+	 *  통장 기준: 지금 남은 돈 − 앞으로 나갈 공과금 − 앞으로 나갈 고정지출(소비)
+	 * 이번 달이면 오늘부터, 앞으로 올 달이면 그 달 전체 날수로 하루 금액을 나눈다.
+	 */
+	const plan = $derived.by(() => {
+		const isNow = data.todayInMonth;
+		const isFuture = data.month > todayMonth;
+		const days = isNow ? data.daysInMonth - todayDay + 1 : isFuture ? data.daysInMonth : 0;
+		const weekDays = isNow ? Math.min(7 - new Date(`${data.today}T00:00:00`).getDay(), days) : 0;
+		const natureOf = new Map(
+			data.categories.filter((c) => c.kind === 'spend').map((c) => [c.name, c.nature])
+		);
+		// 지난 달은 결과만 — 앞으로 나갈 고정지출은 이번 달·앞으로 올 달에서만 센다
+		const unrec =
+			isNow || isFuture ? data.fixedDefs.filter((d) => !data.recordedFixedIds.includes(d.id)) : [];
+		const unrecTotal = unrec.reduce((sum, d) => sum + d.amount, 0);
+		const unrecBill = unrec
+			.filter((d) => natureOf.get(d.category) === 'bill')
 			.reduce((sum, d) => sum + d.amount, 0);
-		const available = data.balance - unrecordedFixed;
-		const daily = Math.floor(available / remainingDays);
-		const weekday = new Date(`${data.today}T00:00:00`).getDay();
-		const weekDaysLeft = Math.min(7 - weekday, remainingDays); // 오늘부터 토요일까지
-		return { remainingDays, unrecordedFixed, available, daily, weekDaysLeft };
+		const unrecOther = unrecTotal - unrecBill;
+		const prevBill = data.prevNature.bill;
+		const thisBill = data.byNature.bill;
+		const consume = data.byNature.consume;
+		const billEstimate = Math.max(prevBill, thisBill + unrecBill);
+		const billLeft = billEstimate - thisBill;
+		const billNote =
+			prevBill > 0 && prevBill >= thisBill + unrecBill
+				? `지난달 공과금 ${num(prevBill)}원만큼 나간다고 봤어요`
+				: `이번 달 공과금(낸 ${num(thisBill)}원${unrecBill > 0 ? ` + 낼 고정 공과금 ${num(unrecBill)}원` : ''})${prevBill === 0 ? ' · 지난달 기록 없음' : ''}`;
+		const billLeftNote =
+			billLeft > 0
+				? `공과금 ${num(billEstimate)}원 중 아직 안 나간 몫`
+				: `이번 달 공과금 ${num(billEstimate)}원은 이미 다 나갔어요`;
+		const b = data.monthBudget;
+		const budget = b
+			? {
+					amount: b.amount,
+					used: b.used,
+					excludeFixed: b.excludeFixed,
+					pct: b.pct,
+					ideal: b.ideal,
+					level: b.level,
+					left: b.excludeFixed ? b.left : b.amount - billEstimate - consume - unrecOther
+				}
+			: null;
+		const cash =
+			data.balance === null ? null : { balance: data.balance, left: data.balance - billLeft - unrecOther };
+		return {
+			isNow,
+			isFuture,
+			days,
+			weekDays,
+			consume,
+			billEstimate,
+			billLeft,
+			unrecOther,
+			billNote,
+			billLeftNote,
+			budget,
+			cash
+		};
 	});
+	/** 음수도 그대로 −로 표기 */
+	const signedNum = (n: number) => (n < 0 ? `−${num(-n)}` : num(n));
 
 	/** 지난달 같은 기간과 비교한 지출 증감 */
 	const spendDelta = $derived(
@@ -498,30 +537,6 @@ formInstallments = '1';
 						> 남아요
 					</p>
 				{/if}
-				{#if pace && !data.monthBudget}
-					<div class="mt-3 rounded-xl bg-surface-2 px-3 py-2.5 text-[12.5px]">
-						{#if pace.available < 0}
-							<p class="tnum font-semibold text-danger">
-								남은 돈보다 나갈 돈이 {num(-pace.available)}원 많아요
-							</p>
-						{:else}
-							<p class="tnum">
-								<span class="text-mute">남은 돈으로 하루</span>
-								<span class="font-num text-[15px] font-bold">{num(Math.max(0, pace.daily))}원</span>
-								<span class="text-mute"> · 이번 주(오늘~토) {pace.weekDaysLeft}일 동안</span>
-								<span class="font-num text-[15px] font-bold"
-									>{num(Math.max(0, pace.daily) * pace.weekDaysLeft)}원</span
-								>
-							</p>
-						{/if}
-						<p class="tnum mt-0.5 text-[11.5px] text-mute">
-							남은 {pace.remainingDays}일(오늘 포함)
-							{#if pace.unrecordedFixed > 0}
-								· 아직 기록하지 않은 고정지출 {num(pace.unrecordedFixed)}원 반영
-							{/if}
-						</p>
-					</div>
-				{/if}
 			{:else}
 				<p class="mt-1 font-num text-[30px] leading-none font-semibold text-faint">—</p>
 				<p class="mt-2 max-w-sm text-[13px] leading-relaxed text-mute">
@@ -537,144 +552,6 @@ formInstallments = '1';
 					</div>
 				{/if}
 			{/if}
-			<!-- 이번 달 예산 -->
-			<div class="mt-4 border-t border-line pt-4">
-				{#if budgetOpen}
-					<form
-						method="POST"
-						action={act('setMonthBudget')}
-						use:enhance={() => {
-							return async ({ result, update }) => {
-								await update({ reset: false });
-								if (result.type === 'success') budgetOpen = false;
-							};
-						}}
-						class="space-y-2.5"
-					>
-						<input type="hidden" name="month" value={data.month} />
-						<label class="block">
-							<span class="eyebrow mb-1 block">{data.monthLabel} 예산 — 이번 달에 쓸 돈</span>
-							<span class="relative block">
-								<input
-									name="amount"
-									bind:value={budgetInput}
-									oninput={() => (budgetInput = money(budgetInput))}
-									inputmode="numeric"
-									autocomplete="off"
-									placeholder="예: 1,500,000"
-									class="input pr-8 text-right font-num text-[18px] font-semibold tabular-nums"
-									aria-label="이번 달 예산"
-								/>
-								<span
-									class="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-[12px] text-mute"
-									>원</span
-								>
-							</span>
-						</label>
-						<label class="flex items-start gap-2 text-[12.5px]">
-							<input type="checkbox" name="excludeFixed" bind:checked={budgetExcludeFixed} class="mt-0.5" />
-							<span>
-								고정지출은 예산에서 빼고 계산
-								<span class="block text-[11.5px] text-mute">월세·구독료 같은 고정지출 말고 생활비만 관리할 때</span>
-							</span>
-						</label>
-						<p class="text-[11.5px] leading-relaxed text-mute">
-							정한 예산은 다음 달에도 그대로 이어져요. 다른 달에서 바꾸면 그 달부터 바뀌어요.
-						</p>
-						{#if msgOf('setMonthBudget')}<p class="msg-error">{msgOf('setMonthBudget')}</p>{/if}
-						<!-- Enter 로 제출하면 첫 번째 제출 버튼이 눌리므로 '저장'을 맨 앞에 두고 화면에서만 뒤로 보낸다 -->
-						<div class="flex flex-wrap justify-end gap-1.5">
-							<button class="btn btn-sm order-last">저장</button>
-							{#if data.monthBudget}
-								<button name="clear" value="1" class="btn-ghost order-first mr-auto !text-danger"
-									>이 달부터 예산 없애기</button
-								>
-							{/if}
-							<button type="button" class="btn-ghost" onclick={() => (budgetOpen = false)}>취소</button>
-						</div>
-					</form>
-				{:else if data.monthBudget}
-					{@const b = data.monthBudget}
-					<div class="flex items-center justify-between gap-2">
-						<h3 class="eyebrow">
-							이번 달 예산{b.excludeFixed ? ' · 고정지출 제외' : ''}
-						</h3>
-						<button class="btn-ghost" onclick={openBudget}><Icon name="edit" size={12} /> 예산</button>
-					</div>
-					<p class="tnum mt-1 flex flex-wrap items-baseline gap-x-1.5">
-						<span class="font-num text-[22px] font-semibold {b.level === 'over' ? 'text-danger' : ''}"
-							>{num(b.used)}</span
-						>
-						<span class="text-[13px] text-mute">/ {num(b.amount)}원 · {b.pct}%</span>
-					</p>
-					<div class="relative mt-2 h-2.5 overflow-hidden rounded-full bg-surface-2" role="img" aria-label="예산의 {b.pct}% 사용">
-						<div
-							class="h-full rounded-full {b.level === 'over'
-								? 'bg-danger'
-								: b.level === 'warn'
-									? 'bg-brand'
-									: 'bg-income'}"
-							style="width: {Math.min(100, b.pct)}%"
-						></div>
-						{#if data.todayInMonth}
-							<!-- 오늘까지 날짜 비율만큼의 위치 -->
-							<span
-								class="absolute top-0 h-full w-0.5 bg-ink/70"
-								style="left: {Math.min(100, (b.ideal / b.amount) * 100)}%"
-								title="오늘까지 적정 사용액"
-							></span>
-						{/if}
-					</div>
-					<p class="tnum mt-1.5 text-[12px] {b.left < 0 ? 'font-semibold text-danger' : 'text-mute'}">
-						{#if b.left >= 0}
-							{num(b.left)}원 남았어요
-						{:else}
-							예산을 {num(-b.left)}원 넘었어요
-						{/if}
-						{#if data.todayInMonth}
-							· 오늘까지 적정 {num(b.ideal)}원 —
-							{#if b.used <= b.ideal}
-								<span class="font-semibold text-income">{num(b.ideal - b.used)}원 아끼는 중</span>
-							{:else}
-								<span class="font-semibold text-danger">{num(b.used - b.ideal)}원 더 썼어요</span>
-							{/if}
-						{/if}
-					</p>
-					{#if budgetPace}
-						<div class="mt-3 rounded-xl bg-surface-2 px-3 py-2.5 text-[12.5px]">
-							{#if budgetPace.available <= 0}
-								<p class="tnum font-semibold text-danger">이번 달 예산을 다 썼어요</p>
-							{:else}
-								<p class="tnum">
-									<span class="text-mute">예산 안에서 하루</span>
-									<span class="font-num text-[15px] font-bold">{num(budgetPace.daily)}원</span>
-									<span class="text-mute"> · 이번 주(오늘~토) {budgetPace.weekDaysLeft}일 동안</span>
-									<span class="font-num text-[15px] font-bold">{num(budgetPace.daily * budgetPace.weekDaysLeft)}원</span>
-								</p>
-							{/if}
-							<p class="tnum mt-0.5 text-[11.5px] text-mute">
-								남은 {budgetPace.remainingDays}일(오늘 포함)
-								{#if budgetPace.unrecordedFixed > 0}
-									· 아직 기록하지 않은 고정지출 {num(budgetPace.unrecordedFixed)}원 미리 뺌
-								{/if}
-								{#if pace && pace.available > 0}
-									· 남은 돈 기준이면 하루 {num(Math.max(0, pace.daily))}원
-								{/if}
-							</p>
-						</div>
-					{/if}
-				{:else}
-					<div
-						class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-line-strong px-3.5 py-3"
-					>
-						<p class="min-w-0 flex-1 text-[12.5px] leading-relaxed text-mute">
-							이번 달에 <b class="text-ink">이만큼만 쓰겠다</b>는 예산을 정하면, 하루에 쓸 돈을 남은 돈이
-							아니라 예산 기준으로 알려 드려요.
-						</p>
-						<button class="btn btn-sm btn-brand shrink-0" onclick={openBudget}>예산 정하기</button>
-					</div>
-				{/if}
-			</div>
 		</div>
 
 		<!-- 입금 -->
@@ -749,6 +626,217 @@ formInstallments = '1';
 					</button>
 				</form>
 			{/if}
+		</div>
+	</section>
+
+	<!-- ── 이번 달 예산 · 쓸 수 있는 돈 ───────────────── -->
+	{#snippet rline(label: string, value: number, kind: 'base' | 'minus' | 'sub', note = '')}
+		<div
+			class="flex items-baseline justify-between gap-3 py-1 {kind === 'sub'
+				? 'mt-1 border-t border-dashed border-line-strong pt-2'
+				: ''}"
+		>
+			<dt class="min-w-0 {kind === 'minus' ? 'text-mute' : 'font-semibold'}">
+				{kind === 'sub' ? '= ' : ''}{label}
+				{#if note}<span class="block text-[11px] font-normal text-faint">{note}</span>{/if}
+			</dt>
+			<dd class="shrink-0 font-num {kind === 'minus' ? 'text-mute' : 'font-semibold'} {value < 0 ? 'text-danger' : ''}">
+				{kind === 'minus' ? (value > 0 ? '−' : '') + num(Math.abs(value)) : signedNum(value)}
+			</dd>
+		</div>
+	{/snippet}
+
+	{#snippet result(label: string, left: number, pot: 'budget' | 'cash')}
+		{@const daily = plan.days > 0 ? Math.trunc(left / plan.days) : 0}
+		<div class="mt-auto border-t border-line px-4 py-3 {left < 0 ? 'bg-danger-soft/50' : 'bg-income-soft/40'}">
+			<div class="flex items-baseline justify-between gap-3">
+				<p class="text-[13px] font-bold">{label}</p>
+				<p class="tnum font-num text-[22px] leading-none font-bold {left < 0 ? 'text-danger' : ''}">
+					{signedNum(left)}<span class="ml-0.5 text-[12px] font-normal text-mute">원</span>
+				</p>
+			</div>
+			{#if plan.days > 0}
+				<p class="tnum mt-1.5 flex flex-wrap gap-x-5 gap-y-0.5 text-[12.5px] text-mute">
+					<span
+						>하루 <b class="font-num text-[17px] {daily < 0 ? 'text-danger' : 'text-ink'}">{signedNum(daily)}</b>원</span
+					>
+					{#if plan.isNow}
+						<span
+							>이번 주(오늘~토) <b class="font-num text-[17px] {daily < 0 ? 'text-danger' : 'text-ink'}"
+								>{signedNum(daily * plan.weekDays)}</b
+							>원</span
+						>
+					{/if}
+				</p>
+			{/if}
+			<p class="mt-1 text-[11.5px] {left < 0 ? 'font-semibold text-danger' : 'text-mute'}">
+				{#if left < 0}
+					{pot === 'budget'
+						? plan.isFuture
+							? `공과금을 빼면 예산보다 ${num(-left)}원 모자라요`
+							: `예산보다 ${num(-left)}원 더 썼어요`
+						: `앞으로 나갈 돈까지 내면 ${num(-left)}원 모자라요`}
+				{:else if plan.days > 0}
+					{plan.isNow ? `남은 ${plan.days}일 동안` : `${plan.days}일 동안`} 하루 이만큼씩 쓰면 딱 맞아요
+				{:else}
+					이 달에 쓰지 않고 남은 돈이에요
+				{/if}
+			</p>
+		</div>
+	{/snippet}
+
+	<section class="card p-4 sm:p-5" aria-label="쓸 수 있는 돈">
+		<header class="flex flex-wrap items-baseline justify-between gap-2">
+			<h2 class="card-title">
+				{plan.isNow ? '이번 달 쓸 수 있는 돈' : plan.isFuture ? `${data.monthLabel} 미리 보기` : `${data.monthLabel} 결과`}
+			</h2>
+			<p class="tnum text-[12px] text-mute">
+				{#if plan.isNow}
+					공과금을 먼저 빼고 계산했어요 · 남은 {plan.days}일(오늘 포함)
+				{:else if plan.isFuture}
+					{plan.days}일 기준 · 공과금은 {data.prevNature.bill > 0 ? '지난달만큼 나간다고 보고 계산' : '고정 공과금 기준'}
+				{/if}
+			</p>
+		</header>
+
+		<div class="mt-3 grid items-stretch gap-4 lg:grid-cols-2">
+			<!-- 예산에서 -->
+			<div class="flex flex-col overflow-hidden rounded-xl border border-line">
+				<div class="flex items-center justify-between gap-2 border-b border-line bg-surface-2/50 px-4 py-2.5">
+					<h3 class="text-[14px] font-bold">예산 기준 <span class="text-[12px] font-normal text-mute">정해 둔 예산에서</span></h3>
+					{#if !budgetOpen}
+						<button class="btn-ghost" onclick={openBudget}>
+							<Icon name="edit" size={12} />
+							{data.monthBudget ? '예산 수정' : '예산 정하기'}
+						</button>
+					{/if}
+				</div>
+
+				{#if budgetOpen}
+					<form
+						method="POST"
+						action={act('setMonthBudget')}
+						use:enhance={() => {
+							return async ({ result, update }) => {
+								await update({ reset: false });
+								if (result.type === 'success') budgetOpen = false;
+							};
+						}}
+						class="space-y-2.5 p-4"
+					>
+						<input type="hidden" name="month" value={data.month} />
+						<label class="block">
+							<span class="eyebrow mb-1 block">{data.monthLabel} 예산 — 이번 달에 쓸 돈(공과금 포함)</span>
+							<span class="relative block">
+								<input
+									name="amount"
+									bind:value={budgetInput}
+									oninput={() => (budgetInput = money(budgetInput))}
+									inputmode="numeric"
+									autocomplete="off"
+									placeholder="예: 2,400,000"
+									class="input pr-8 text-right font-num text-[18px] font-semibold tabular-nums"
+									aria-label="이번 달 예산"
+								/>
+								<span class="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-[12px] text-mute"
+									>원</span
+								>
+							</span>
+						</label>
+						<label class="flex items-start gap-2 text-[12.5px]">
+							<input type="checkbox" name="excludeFixed" bind:checked={budgetExcludeFixed} class="mt-0.5" />
+							<span>
+								고정지출은 예산에서 빼고 계산
+								<span class="block text-[11.5px] text-mute">월세·구독료 같은 고정지출 말고 생활비만 관리할 때</span>
+							</span>
+						</label>
+						<p class="text-[11.5px] leading-relaxed text-mute">
+							정한 예산은 다음 달에도 그대로 이어져요. 다른 달에서 바꾸면 그 달부터 바뀌어요.
+						</p>
+						{#if msgOf('setMonthBudget')}<p class="msg-error">{msgOf('setMonthBudget')}</p>{/if}
+						<!-- Enter 로 제출하면 첫 번째 제출 버튼이 눌리므로 '저장'을 맨 앞에 두고 화면에서만 뒤로 보낸다 -->
+						<div class="flex flex-wrap justify-end gap-1.5">
+							<button class="btn btn-sm order-last">저장</button>
+							{#if data.monthBudget}
+								<button name="clear" value="1" class="btn-ghost order-first mr-auto !text-danger"
+									>이 달부터 예산 없애기</button
+								>
+							{/if}
+							<button type="button" class="btn-ghost" onclick={() => (budgetOpen = false)}>취소</button>
+						</div>
+					</form>
+				{:else if plan.budget}
+					{@const b = plan.budget}
+					<!-- 사용률 -->
+					<div class="px-4 pt-3">
+						<p class="tnum flex items-baseline justify-between text-[12px] text-mute">
+							<span>예산 {num(b.amount)}원 중 <b class="font-num text-ink">{num(b.used)}</b>원 썼어요{b.excludeFixed ? ' (고정지출 제외)' : ''}</span>
+							<span class="font-semibold {b.level === 'over' ? 'text-danger' : b.level === 'warn' ? 'text-brand' : 'text-income'}">{b.pct}%</span>
+						</p>
+						<div class="relative mt-1.5 h-2 overflow-hidden rounded-full bg-surface-2" role="img" aria-label="예산의 {b.pct}% 사용">
+							<div
+								class="h-full rounded-full {b.level === 'over' ? 'bg-danger' : b.level === 'warn' ? 'bg-brand' : 'bg-income'}"
+								style="width: {Math.min(100, b.pct)}%"
+							></div>
+							{#if plan.isNow}
+								<span class="absolute top-0 h-full w-0.5 bg-ink/70" style="left: {Math.min(100, (b.ideal / b.amount) * 100)}%" title="오늘까지 적정 사용액"></span>
+							{/if}
+						</div>
+						{#if plan.isNow}
+							<p class="tnum mt-1 text-[11.5px] text-mute">
+								오늘까지 적정 {num(b.ideal)}원 —
+								{#if b.used <= b.ideal}
+									<span class="font-semibold text-income">{num(b.ideal - b.used)}원 아끼는 중</span>
+								{:else}
+									<span class="font-semibold text-danger">{num(b.used - b.ideal)}원 더 썼어요</span>
+								{/if}
+							</p>
+						{/if}
+					</div>
+					<dl class="tnum px-4 py-3 text-[13px]">
+						{@render rline(plan.isNow ? '이번 달 예산' : `${Number(data.month.slice(5))}월 예산`, b.amount, 'base')}
+						{#if b.excludeFixed}
+							{@render rline('쓴 돈 (고정지출 제외)', b.used, 'minus')}
+						{:else}
+							{@render rline('공과금', plan.billEstimate, 'minus', plan.billNote)}
+							{@render rline('소비에 쓸 수 있는 돈', b.amount - plan.billEstimate, 'sub')}
+							{@render rline(plan.isNow ? '이번 달에 이미 쓴 소비' : '그 달에 쓴 소비', plan.consume, 'minus')}
+							{#if plan.unrecOther > 0}
+								{@render rline('앞으로 나갈 고정지출', plan.unrecOther, 'minus')}
+							{/if}
+						{/if}
+					</dl>
+					{@render result(plan.isNow ? '이번 달 더 쓸 수 있는 돈' : plan.isFuture ? `${Number(data.month.slice(5))}월에 쓸 수 있는 돈` : '그 달에 남은 돈', b.left, 'budget')}
+				{:else}
+					<p class="px-4 py-6 text-[12.5px] leading-relaxed text-mute">
+						이번 달에 <b class="text-ink">이만큼만 쓰겠다</b>는 예산을 정하면, 공과금을 먼저 떼고 소비에 얼마를 쓸 수
+						있는지 계산해 드려요.
+					</p>
+				{/if}
+			</div>
+
+			<!-- 가진 돈에서 -->
+			<div class="flex flex-col overflow-hidden rounded-xl border border-line">
+				<div class="flex items-center justify-between gap-2 border-b border-line bg-surface-2/50 px-4 py-2.5">
+					<h3 class="text-[14px] font-bold">통장 기준 <span class="text-[12px] font-normal text-mute">지금 가진 돈에서</span></h3>
+					<a class="btn-ghost" href={resolve(`/wallet?m=${data.month}`)}>통장·카드</a>
+				</div>
+				{#if plan.cash}
+					{@const c = plan.cash}
+					<dl class="tnum px-4 py-3 text-[13px]">
+						{@render rline(plan.isFuture ? '월초에 남은 돈' : '지금 남은 돈', c.balance, 'base', '통장 합계에서 아직 안 낸 카드값을 뺀 금액')}
+						{@render rline('앞으로 나갈 공과금', plan.billLeft, 'minus', plan.billLeftNote)}
+						{#if plan.unrecOther > 0}
+							{@render rline('앞으로 나갈 고정지출', plan.unrecOther, 'minus')}
+						{/if}
+					</dl>
+					{@render result(plan.isNow ? '이번 달 더 쓸 수 있는 돈' : plan.isFuture ? `${Number(data.month.slice(5))}월에 쓸 수 있는 돈` : '그 달에 남은 돈', c.left, 'cash')}
+				{:else}
+					<p class="px-4 py-6 text-[12.5px] leading-relaxed text-mute">
+						통장 잔액을 기록하면 가진 돈에서 공과금을 빼고 얼마를 쓸 수 있는지 계산해 드려요.
+					</p>
+				{/if}
+			</div>
 		</div>
 	</section>
 

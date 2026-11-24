@@ -204,6 +204,7 @@ export interface MonthData {
 	unassignedNet: number; // 통장을 지정하지 않은 입금·지출과 저축의 누적 합(기록 시작 이후)
 	transfers: Transfer[]; // 이번 달 송금
 	byNature: { consume: number; bill: number }; // 이번 달 지출을 분류 성격별로 나눈 합
+	prevNature: { consume: number; bill: number }; // 지난달 한 달 전체의 소비·공과금
 	cardDebts: CardDebt[]; // 카드별 미결제 금액
 	cardPayments: CardPayment[]; // 이번 달 카드대금 결제(통장 → 카드)
 	cardAdjustments: CardAdjustment[]; // 이번 달 카드 금액 조정

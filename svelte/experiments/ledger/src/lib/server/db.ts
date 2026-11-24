@@ -1751,6 +1751,7 @@ export function getMonthData(month: string, selectedDay: number): MonthData {
 		unassignedNet,
 		transfers,
 		byNature,
+		prevNature: natureTotals(addMonths(month, -1)),
 		cardDebts,
 		cardPayments: payments,
 		cardAdjustments,
@@ -2196,6 +2197,12 @@ export function getCardTrend(endMonth: string, count = 12): SeriesTrend {
 			values: months.map((m) => rows.find((r) => r.method_id === c.id && r.mon === m)?.s ?? 0)
 		}))
 	};
+}
+
+/** 한 달 전체의 소비·공과금 지출 합계 */
+function natureTotals(month: string): { consume: number; bill: number } {
+	const t = getNatureTrend(month, 1);
+	return { consume: t.series[0].values[0], bill: t.series[1].values[0] };
 }
 
 /** 최근 count 달의 소비·공과금 지출(분류의 성격 기준) */
