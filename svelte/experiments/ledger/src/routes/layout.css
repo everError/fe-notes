@@ -130,6 +130,47 @@
 	}
 }
 
+/* 휴지통 버튼 — 한 번 누르면 확인 상태 */
+.iconbtn-danger.is-armed {
+	position: relative;
+	background: var(--color-danger);
+	color: #fff;
+}
+.iconbtn-danger.is-armed::after {
+	content: '한 번 더 누르면 삭제';
+	position: absolute;
+	right: calc(100% + 6px);
+	top: 50%;
+	transform: translateY(-50%);
+	white-space: nowrap;
+	border-radius: 8px;
+	background: var(--color-danger);
+	color: #fff;
+	padding: 3px 8px;
+	font-size: 11px;
+	font-weight: 700;
+	pointer-events: none;
+	z-index: 5;
+}
+
+/* 보내는 중인 폼 — 버튼을 잠깐 막는다 */
+form[aria-busy='true'] button:not([type='button']) {
+	opacity: 0.55;
+	pointer-events: none;
+}
+
+/* 저장 알림 */
+.toast {
+	animation: toast-in 0.18s ease-out;
+	pointer-events: none;
+}
+@keyframes toast-in {
+	from {
+		opacity: 0;
+		transform: translateY(8px);
+	}
+}
+
 /* 금액 열 정렬 */
 .tnum {
 	font-variant-numeric: tabular-nums;

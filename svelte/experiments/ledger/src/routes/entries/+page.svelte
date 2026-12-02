@@ -77,6 +77,12 @@
 					: 'custom'
 	);
 
+	/** 분류·날짜·금액 조건 — 하나라도 걸려 있으면 펼쳐 둔다 */
+	const detailCount = $derived(
+		f.categories.length + (f.min !== undefined ? 1 : 0) + (f.max !== undefined ? 1 : 0) + (activeRange === 'custom' ? 1 : 0)
+	);
+	const detailOpen = $derived(detailCount > 0);
+
 	/** 날짜순 정렬일 때만 날짜 머리글로 묶는다 */
 	const grouped = $derived(f.sort === 'date_desc' || f.sort === 'date_asc');
 
@@ -243,8 +249,6 @@
 		<input type="hidden" name="m" value={data.month} />
 			{#if f.methodKind}<input type="hidden" name="mkind" value={f.methodKind} />{/if}
 		{#if !data.isDefaultRange}
-			{#if f.from}<input type="hidden" name="from" value={f.from} />{/if}
-			{#if f.to}<input type="hidden" name="to" value={f.to} />{/if}
 			{#if page.url.searchParams.get('range') === 'all'}<input
 					type="hidden"
 					name="range"
@@ -319,6 +323,15 @@
 			</label>
 		</div>
 
+		<details class="group rounded-xl border border-line" open={detailOpen}>
+			<summary class="flex items-center justify-between gap-2 px-3 py-2 text-[12.5px] font-semibold text-mute hover:text-ink">
+				<span>
+					분류 · 날짜 · 금액 조건
+					{#if detailCount > 0}<span class="ml-1 rounded-full bg-ink px-1.5 py-0.5 text-[10.5px] text-white">{detailCount}</span>{/if}
+				</span>
+				<span class="transition-transform group-open:rotate-180"><Icon name="chevronDown" size={14} /></span>
+			</summary>
+			<div class="space-y-3 border-t border-line p-3">
 		<fieldset class="space-y-1.5">
 			<legend class="eyebrow mb-1">분류 · 여러 개를 골라 함께 볼 수 있어요</legend>
 			<div class="flex flex-wrap gap-1.5">
@@ -351,7 +364,6 @@
 					name="from"
 					value={data.isDefaultRange ? '' : (f.from ?? '')}
 					class="input font-num"
-					disabled={!data.isDefaultRange}
 				/>
 			</label>
 			<label class="block">
@@ -361,7 +373,6 @@
 					name="to"
 					value={data.isDefaultRange ? '' : (f.to ?? '')}
 					class="input font-num"
-					disabled={!data.isDefaultRange}
 				/>
 			</label>
 			<label class="block">
@@ -387,6 +398,8 @@
 				/>
 			</label>
 		</div>
+			</div>
+		</details>
 
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<label class="flex items-center gap-2 text-[12.5px] text-mute">

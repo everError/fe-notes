@@ -3,6 +3,8 @@
 		| 'plus'
 		| 'chevronLeft'
 		| 'chevronRight'
+		| 'chevronUp'
+		| 'chevronDown'
 		| 'edit'
 		| 'trash'
 		| 'check'
@@ -30,6 +32,8 @@
 		plus: 'M10 4v12M4 10h12',
 		chevronLeft: 'M13 5l-6 5 6 5',
 		chevronRight: 'M7 5l6 5-6 5',
+		chevronUp: 'M5 12.5l5-5 5 5',
+		chevronDown: 'M5 7.5l5 5 5-5',
 		edit: 'M4 13.5L12.8 4.7a1.6 1.6 0 0 1 2.3 0l.2.2a1.6 1.6 0 0 1 0 2.3L6.5 16H4v-2.5z',
 		trash:
 			'M5 6.5h10M8 6V4.8c0-.4.4-.8.8-.8h2.4c.4 0 .8.4.8.8V6M6.5 6.5l.6 8c0 .6.5 1 1 1h3.8c.5 0 1-.4 1-1l.6-8',

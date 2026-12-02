@@ -21,7 +21,7 @@ export const load: PageServerLoad = async ({ url, parent }) => {
 	const p = url.searchParams;
 
 	// 기간을 따로 주지 않으면 보고 있는 달 전체, range=all 이면 전체 기간
-	const hasRange = p.has('from') || p.has('to');
+	const hasRange = Boolean(readDate(p.get('from')) || readDate(p.get('to'))); // 빈 날짜 칸은 기간을 정하지 않은 것으로 본다
 	const all = p.get('range') === 'all';
 	const from = readDate(p.get('from')) ?? (hasRange || all ? undefined : `${month}-01`);
 	const to =

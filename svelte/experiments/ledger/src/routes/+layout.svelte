@@ -80,6 +80,107 @@
 	/** 지금 화면에서 달만 바꾸는 주소 */
 	const monthHref = (m: string) => resolve(`${current.path}?m=${m}`);
 
+	/* ---------------- 모든 화면 공통: 저장 알림 · 삭제 두 번 확인 · 두 번 제출 막기 ---------------- */
+
+	/** 저장이 끝나면 화면 아래에 잠깐 알림을 띄운다 */
+	const DONE: Record<string, string> = {
+		update: '수정했어요',
+		delete: '삭제했어요',
+		deleteTransfer: '송금 기록을 지웠어요',
+		deleteCardPayment: '카드대금 결제 기록을 지웠어요',
+		deleteCardAdjustment: '조정 기록을 지웠어요',
+		payCard: '카드대금 결제를 기록했어요',
+		transfer: '송금을 기록했어요',
+		adjustCard: '명세서 금액에 맞췄어요',
+		setStart: '잔액을 저장했어요',
+		setMonthBudget: '예산을 저장했어요',
+		budgetSet: '예산을 저장했어요',
+		recordAllFixed: '고정지출을 기록했어요',
+		recordFixed: '고정지출을 기록했어요',
+		addFixed: '고정지출을 추가했어요',
+		deleteFixed: '고정지출을 지웠어요',
+		catAdd: '분류를 추가했어요',
+		catDelete: '분류를 지웠어요',
+		methodAdd: '추가했어요',
+		methodDelete: '지웠어요',
+		goalAdd: '저축 목표를 만들었어요',
+		goalDelete: '저축 목표를 지웠어요'
+	};
+	let toast = $state<{ text: string; key: number } | null>(null);
+	let toastTimer: ReturnType<typeof setTimeout> | undefined;
+	$effect(() => {
+		const f = page.form as { where?: string; ok?: boolean; entries?: number } | null;
+		// 결과가 돌아왔으니 막아 둔 폼을 풀어 준다
+		for (const el of document.querySelectorAll('form[aria-busy="true"]')) el.removeAttribute('aria-busy');
+		if (!f?.ok || !f.where || f.where === 'add') return; // 기록하기는 입력칸 옆에 따로 알려 준다
+		const text =
+			f.where === 'backupNow'
+				? `백업했어요 (내역 ${(f.entries ?? 0).toLocaleString('ko-KR')}건)`
+				: (DONE[f.where] ?? '저장했어요');
+		toast = { text, key: Date.now() };
+		clearTimeout(toastTimer);
+		toastTimer = setTimeout(() => (toast = null), 2400);
+	});
+	$effect(() => {
+		void page.url.href; // 다른 화면으로 가면 막아 둔 폼을 푼다
+		for (const el of document.querySelectorAll('form[aria-busy="true"]')) el.removeAttribute('aria-busy');
+	});
+
+	/**
+	 * 휴지통 버튼은 한 번 누르면 "한 번 더 누르면 삭제"로 바뀌고, 3초 안에 다시 눌러야 지워진다.
+	 * 같은 폼을 연달아 두 번 보내지 않도록 응답이 올 때까지 막는다.
+	 */
+	$effect(() => {
+		let armed: HTMLButtonElement | null = null;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const disarm = () => {
+			armed?.classList.remove('is-armed');
+			armed = null;
+			clearTimeout(timer);
+		};
+		const onClick = (e: MouseEvent) => {
+			const btn = (e.target as Element | null)?.closest?.('button.iconbtn-danger') as HTMLButtonElement | null;
+			if (!btn) {
+				disarm();
+				return;
+			}
+			if (btn === armed) {
+				disarm(); // 두 번째 — 그대로 지운다
+				return;
+			}
+			disarm();
+			e.preventDefault();
+			e.stopImmediatePropagation();
+			armed = btn;
+			btn.classList.add('is-armed');
+			timer = setTimeout(disarm, 3000);
+		};
+		const onSubmit = (e: SubmitEvent) => {
+			const form = e.target as HTMLFormElement;
+			// form.method 는 'method' 라는 이름의 입력칸에 가려질 수 있어 속성으로 읽는다
+			if (!(form instanceof HTMLFormElement) || (form.getAttribute('method') ?? 'get').toLowerCase() !== 'post') return;
+			if (form.getAttribute('aria-busy') === 'true') {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				return;
+			}
+			form.setAttribute('aria-busy', 'true');
+			setTimeout(() => form.removeAttribute('aria-busy'), 5000); // 응답이 없어도 5초 뒤에는 다시 누를 수 있게
+		};
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key === 'Escape') disarm();
+		};
+		document.addEventListener('click', onClick, true);
+		document.addEventListener('submit', onSubmit, true);
+		document.addEventListener('keydown', onKey);
+		return () => {
+			document.removeEventListener('click', onClick, true);
+			document.removeEventListener('submit', onSubmit, true);
+			document.removeEventListener('keydown', onKey);
+			clearTimeout(timer);
+		};
+	});
+
 	const today = new Date();
 	const todayText = `${today.getMonth() + 1}월 ${today.getDate()}일 ${'일월화수목금토'[today.getDay()]}요일`;
 </script>
@@ -190,6 +291,21 @@
 			{@render children()}
 		</main>
 	</div>
+
+	{#if toast}
+		{#key toast.key}
+			<div
+				class="toast fixed inset-x-0 bottom-20 z-40 flex justify-center px-4 lg:bottom-6 lg:pl-[232px]"
+				role="status"
+				aria-live="polite"
+			>
+				<p class="inline-flex items-center gap-2 rounded-full bg-ink px-4 py-2.5 text-[13px] font-semibold text-white shadow-card">
+					<Icon name="check" size={14} />
+					{toast.text}
+				</p>
+			</div>
+		{/key}
+	{/if}
 
 	<!-- 모바일 하단 탭 -->
 	<nav

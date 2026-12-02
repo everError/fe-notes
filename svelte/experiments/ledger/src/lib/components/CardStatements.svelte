@@ -98,6 +98,8 @@
 		book ? book.statements.filter((x) => x.month < s.month).reduce((t, x) => t + x.remaining, 0) : 0;
 </script>
 
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape' && open) open = null; }} />
+
 <section id="card-statements" class="card scroll-mt-20 overflow-hidden" aria-label="카드별 월별 명세서">
 	<header class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-5">
 		<div class="flex items-center gap-2.5">

@@ -53,7 +53,7 @@
 		Object.fromEntries(data.compare.byCategory.map((c) => [c.name, c.amount]))
 	);
 	const compareLabel = $derived(
-		data.compare.days > 0
+		data.compare.days > 0 && data.compare.prevSpendTotal > 0 // 지난달에 기록이 없으면 비교하지 않는다
 			? data.todayInMonth
 				? `지난달 같은 기간(1~${data.compare.days}일)`
 				: '지난달'

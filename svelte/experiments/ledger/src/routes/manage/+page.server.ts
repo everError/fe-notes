@@ -1,6 +1,7 @@
 import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import * as db from '#lib/server/db';
+import { backupDatabase, backupDir, keepCount, listBackups, MANUAL_KEEP } from '#lib/server/backup.js';
 import { isValidMonth, monthKey, parseAmount } from '#lib/format';
 import {
 	COLOR_RE,
@@ -32,7 +33,15 @@ function readBudget(raw: FormDataEntryValue | null): number | null {
 export const load: PageServerLoad = async ({ parent }) => {
 	await db.ensureSeeded();
 	const { month } = await parent();
-	return db.getMonthData(month, 1);
+	return {
+		...db.getMonthData(month, 1),
+		backup: {
+			dir: backupDir().replace(process.cwd(), '.'),
+			keep: keepCount(),
+			manualKeep: MANUAL_KEEP,
+			list: listBackups().map(({ name, label, size, createdAt }) => ({ name, label, size, createdAt }))
+		}
+	};
 };
 
 /** 고정지출 입력 검증 — 통과하면 값을, 아니면 실패 응답을 돌려준다 */
@@ -279,7 +288,25 @@ export const actions: Actions = {
 
 	/* ---------------- 데이터 ---------------- */
 
+	backupNow: async () => {
+		const d = new Date();
+		const p = (n: number) => String(n).padStart(2, '0');
+		try {
+			const r = backupDatabase({ label: `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}` });
+			if (r.status === 'no-db') return fail(400, { where: 'backupNow', message: '아직 저장된 데이터가 없어요.' });
+			return { where: 'backupNow', ok: true, entries: r.entries ?? 0 };
+		} catch (err) {
+			return fail(500, { where: 'backupNow', message: `백업하지 못했어요: ${err instanceof Error ? err.message : err}` });
+		}
+	},
+
 	clearAll: async () => {
+		// 지우기 전에 지금 데이터를 한 번 더 백업해 둔다(되돌리기용)
+		try {
+			backupDatabase({ label: 'before-clear' });
+		} catch (err) {
+			return fail(500, { where: 'clearAll', message: `백업하지 못해 지우지 않았어요: ${err instanceof Error ? err.message : err}` });
+		}
 		db.clearAll();
 		redirect(303, '/');
 	}

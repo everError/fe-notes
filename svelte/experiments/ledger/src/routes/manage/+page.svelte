@@ -22,6 +22,7 @@
 	let open = $state<string | null>(null);
 	let catKind = $state<'spend' | 'income'>('spend');
 	let confirmReset = $state(false);
+	let showAllBackups = $state(false);
 	let newMethodKind = $state<'card' | 'account'>('card');
 	let newCycle = $state('');
 	let newPay = $state('');
@@ -79,6 +80,8 @@
 		e.currentTarget.value = digits ? num(Number(digits)) : '';
 	};
 </script>
+
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape' && open) { open = null; confirmReset = false; } }} />
 
 <svelte:head>
 	<title>{TABS.find(([k]) => k === tab)?.[1] ?? '설정'} — 달통장</title>
@@ -761,6 +764,52 @@
 
 	<!-- ── 내보내기 ─────────────────────────────── -->
 	{#if tab === 'data'}
+	<section class="card p-4 sm:p-5" aria-label="백업">
+		<div class="flex flex-wrap items-start justify-between gap-3">
+			<div class="min-w-0">
+				<h2 class="card-title">백업</h2>
+				<p class="mt-0.5 text-[12.5px] leading-relaxed text-mute">
+					<code class="rounded bg-surface-2 px-1 text-[11.5px]">npm run dev</code> 로 켤 때마다 하루 한 번
+					<code class="rounded bg-surface-2 px-1 text-[11.5px]">{data.backup.dir}</code> 에 자동으로 복사해 두고, 최근
+					<b class="text-ink">{data.backup.keep}개</b>만 남겨요. 아래 '지금 백업'으로 만든 것은 따로 {data.backup.manualKeep}개까지 남아요.
+				</p>
+			</div>
+			<form method="POST" action={act('backupNow')} use:enhance>
+				<button class="btn btn-sm"><Icon name="download" size={13} /> 지금 백업</button>
+			</form>
+		</div>
+		{#if msg('backupNow', 'clearAll')}<p class="msg-error mt-3">{msg('backupNow', 'clearAll')}</p>{/if}
+		{#if data.backup.list.length}
+			<ul class="mt-3 divide-y divide-line rounded-lg border border-line text-[12.5px]">
+				{#each data.backup.list.slice(0, showAllBackups ? undefined : 5) as b (b.name)}
+					<li class="flex items-center gap-3 px-3 py-2">
+						<span class="min-w-0 flex-1 truncate font-num">{b.name}</span>
+						<span class="hidden shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold sm:inline {b.label ? 'bg-surface-2 text-mute' : 'bg-brand-soft text-brand'}">
+							{b.label.startsWith('before-restore') ? '되돌리기 전' : b.label.startsWith('before-clear') ? '지우기 전' : b.label ? '직접' : '자동'}
+						</span>
+						<span class="w-16 shrink-0 text-right text-faint tnum">{num(Math.round(b.size / 1024))}KB</span>
+						<span class="w-32 shrink-0 text-right text-mute tnum">{new Date(b.createdAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+					</li>
+				{/each}
+			</ul>
+			{#if data.backup.list.length > 5}
+				<button type="button" class="mt-2 text-[12px] font-semibold text-mute hover:text-ink" onclick={() => (showAllBackups = !showAllBackups)}>
+					{showAllBackups ? '접기' : `전체 ${data.backup.list.length}개 보기`}
+				</button>
+			{/if}
+		{:else}
+			<p class="mt-3 rounded-lg bg-surface-2 px-3 py-2.5 text-[12.5px] text-mute">아직 백업이 없어요. 다음에 npm run dev 로 켜면 자동으로 만들어져요.</p>
+		{/if}
+		<details class="mt-3 text-[12.5px] text-mute">
+			<summary class="cursor-pointer font-semibold hover:text-ink">백업으로 되돌리려면</summary>
+			<ol class="mt-2 list-decimal space-y-1 pl-5 leading-relaxed">
+				<li>개발 서버(npm run dev)를 꺼요.</li>
+				<li>터미널에서 <code class="rounded bg-surface-2 px-1">npm run restore</code> 로 목록을 보고,</li>
+				<li><code class="rounded bg-surface-2 px-1">npm run restore -- 파일이름.db</code> 로 되돌려요. 되돌리기 전 데이터도 '되돌리기 전' 백업으로 남아요.</li>
+			</ol>
+		</details>
+	</section>
+
 	<section class="card p-4 sm:p-5" aria-label="데이터 내보내기">
 		<h2 class="card-title">데이터 내보내기</h2>
 		<p class="mt-0.5 text-[12.5px] leading-relaxed text-mute">
@@ -781,7 +830,7 @@
 		<div>
 			<h2 class="card-title">데이터 모두 지우기</h2>
 			<p class="mt-0.5 text-[12.5px] text-mute">
-				저장된 내역, 고정지출, 예산, 저축 목표, 결제수단을 모두 지워요. 되돌릴 수 없어요.
+				저장된 내역, 고정지출, 예산, 저축 목표, 결제수단을 모두 지워요. 지우기 직전 데이터는 '지우기 전' 백업으로 남겨 둬요.
 			</p>
 		</div>
 		{#if confirmReset}

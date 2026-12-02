@@ -1,7 +1,7 @@
 ﻿<script lang="ts">
 	import { enhance } from '$app/forms';
 	import type { SubmitFunction } from '$app/forms';
-	import { afterNavigate } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import type { PageProps } from './$types';
 	import Icon from '#lib/components/Icon.svelte';
@@ -46,6 +46,7 @@
 
 	let editBuf = $state<{
 		id: number;
+		date: string;
 		kind: Kind;
 		amount: string;
 		category: string;
@@ -85,11 +86,47 @@
 		budgetOpen = false;
 	});
 
-	/* 좁은 화면에서는 날짜를 누르면 기록 패널로 이동한다 */
-	afterNavigate(({ type }) => {
-		if (type === 'link' && window.innerWidth < 1280) {
+	/* 좁은 화면에서는 달력의 날짜를 눌렀을 때만 기록 패널로 이동한다(달 바꾸기·메뉴 이동은 그대로) */
+	let scrollToPanel = false;
+	afterNavigate(() => {
+		if (scrollToPanel && window.innerWidth < 1280) {
 			panelEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 		}
+		scrollToPanel = false;
+	});
+
+	/** 고른 날짜를 하루씩 옮긴다 — 달 끝을 넘으면 이웃 달로 */
+	function moveDay(step: number) {
+		const d = new Date(Number(data.month.slice(0, 4)), Number(data.month.slice(5, 7)) - 1, data.selectedDay + step);
+		const m = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
+		goto(resolve(`/?m=${m}&d=${d.getDate()}`), { reset: false });
+	}
+
+	/** 키보드: ←/→ 하루, ↑/↓ 일주일 이동 · Esc 로 열린 편집 닫기 */
+	function onWindowKey(e: KeyboardEvent) {
+		if (e.key === 'Escape') {
+			if (editBuf || budgetOpen || mode !== 'entry') {
+				editBuf = null;
+				budgetOpen = false;
+				mode = 'entry';
+				e.preventDefault();
+			}
+			return;
+		}
+		if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+		const el = e.target as HTMLElement | null;
+		if (el instanceof Element && el.closest('input, select, textarea, [contenteditable], [role="slider"]')) return;
+		const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
+		if (!step) return;
+		e.preventDefault();
+		moveDay(step);
+	}
+
+	/** 메모 자동완성 — 이번 달에 쓴 메모(자주 쓴 순) */
+	const memoSuggestions = $derived.by(() => {
+		const count = new Map<string, number>();
+		for (const e of data.entries) if (e.memo) count.set(e.memo, (count.get(e.memo) ?? 0) + 1);
+		return [...count.entries()].sort((a, b) => b[1] - a[1]).slice(0, 40).map(([m]) => m);
 	});
 
 	/* ---------------- 파생 값 ---------------- */
@@ -198,12 +235,31 @@
 			cash
 		};
 	});
+	/** '쓸 수 있는 돈'을 접어 두면 달력이 바로 보인다 — 이 브라우저에만 기억 */
+	let planCollapsed = $state(false);
+	$effect(() => {
+		try {
+			planCollapsed = localStorage.getItem('ledger.planCollapsed') === '1';
+		} catch {
+			/* 저장소를 못 쓰면 늘 펼쳐 둔다 */
+		}
+	});
+	function togglePlan() {
+		planCollapsed = !planCollapsed;
+		try {
+			localStorage.setItem('ledger.planCollapsed', planCollapsed ? '1' : '0');
+		} catch {
+			/* 무시 */
+		}
+	}
+
 	/** 음수도 그대로 −로 표기 */
 	const signedNum = (n: number) => (n < 0 ? `−${num(-n)}` : num(n));
 
 	/** 지난달 같은 기간과 비교한 지출 증감 */
 	const spendDelta = $derived(
-		data.compare.days > 0 ? data.spendTotal - data.compare.prevSpendTotal : null
+		// 지난달에 기록이 없으면(기록 시작 전) 비교하지 않는다
+		data.compare.days > 0 && data.compare.prevSpendTotal > 0 ? data.spendTotal - data.compare.prevSpendTotal : null
 	);
 
 	const weeks = $derived.by(() => {
@@ -365,9 +421,13 @@ formInstallments = '1';
 	};
 
 	const afterUpdate: SubmitFunction = () => {
+		const moved = editBuf && editBuf.date !== data.selectedDate ? editBuf.date : null;
 		return async ({ result, update }) => {
 			await update({ reset: false });
-			if (result.type === 'success') editBuf = null;
+			if (result.type !== 'success') return;
+			editBuf = null;
+			// 날짜를 바꿨으면 옮겨 간 날을 열어 준다
+			if (moved) goto(resolve(`/?m=${moved.slice(0, 7)}&d=${Number(moved.slice(8, 10))}`), { reset: false });
 		};
 	};
 
@@ -380,6 +440,7 @@ formInstallments = '1';
 	function startEdit(e: Entry) {
 		editBuf = {
 			id: e.id,
+			date: e.date,
 			kind: e.kind,
 			amount: String(e.amount),
 			category: e.category,
@@ -461,6 +522,12 @@ formInstallments = '1';
 		return digits ? num(Number(digits)) : '';
 	};
 </script>
+
+<svelte:window onkeydown={onWindowKey} />
+
+<datalist id="memo-suggest">
+	{#each memoSuggestions as m (m)}<option value={m}></option>{/each}
+</datalist>
 
 <svelte:head>
 	<title>달통장 — {data.monthLabel}</title>
@@ -690,15 +757,32 @@ formInstallments = '1';
 			<h2 class="card-title">
 				{plan.isNow ? '이번 달 쓸 수 있는 돈' : plan.isFuture ? `${data.monthLabel} 미리 보기` : `${data.monthLabel} 결과`}
 			</h2>
-			<p class="tnum text-[12px] text-mute">
-				{#if plan.isNow}
-					공과금을 먼저 빼고 계산했어요 · 남은 {plan.days}일(오늘 포함)
-				{:else if plan.isFuture}
-					{plan.days}일 기준 · 공과금은 {data.prevNature.bill > 0 ? '지난달만큼 나간다고 보고 계산' : '고정 공과금 기준'}
-				{/if}
-			</p>
+			<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+				<p class="tnum text-[12px] text-mute">
+					{#if plan.isNow}
+						공과금을 먼저 빼고 계산했어요 · 남은 {plan.days}일(오늘 포함)
+					{:else if plan.isFuture}
+						{plan.days}일 기준 · 공과금은 {data.prevNature.bill > 0 ? '지난달만큼 나간다고 보고 계산' : '고정 공과금 기준'}
+					{/if}
+				</p>
+				<button type="button" class="btn-ghost !px-2 !py-1 text-[12px]" aria-expanded={!planCollapsed} onclick={togglePlan}>
+					<Icon name={planCollapsed ? 'chevronDown' : 'chevronUp'} size={12} />
+					{planCollapsed ? '펼치기' : '접기'}
+				</button>
+			</div>
 		</header>
 
+		{#if planCollapsed}
+			<div class="tnum mt-2 flex flex-wrap gap-2 text-[13px]">
+				{#if plan.budget}
+					<span class="rounded-lg bg-surface-2 px-3 py-1.5">예산 기준 <b class="font-num text-[14.5px] {plan.budget.left < 0 ? 'text-danger' : 'text-income'}">{signedNum(plan.budget.left)}원</b></span>
+				{/if}
+				{#if plan.cash}
+					<span class="rounded-lg bg-surface-2 px-3 py-1.5">통장 기준 <b class="font-num text-[14.5px] {plan.cash.left < 0 ? 'text-danger' : 'text-income'}">{signedNum(plan.cash.left)}원</b></span>
+				{/if}
+				{#if !plan.budget && !plan.cash}<span class="text-mute">예산이나 통장 잔액을 정하면 계산해 드려요.</span>{/if}
+			</div>
+		{:else}
 		<div class="mt-3 grid items-stretch gap-4 lg:grid-cols-2">
 			<!-- 예산에서 -->
 			<div class="flex flex-col overflow-hidden rounded-xl border border-line">
@@ -838,6 +922,7 @@ formInstallments = '1';
 				{/if}
 			</div>
 		</div>
+		{/if}
 	</section>
 
 <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_344px]">
@@ -907,7 +992,8 @@ formInstallments = '1';
 							{@const heat = !future && cell.spend > 0 ? Math.round((cell.spend / maxDaySpend) * 24) + 4 : 0}
 							<a
 								href={resolve(`/?m=${data.month}&d=${cell.day}`)}
-								data-sveltekit-noscroll
+								data-sveltekit-reset="false"
+								onclick={() => (scrollToPanel = true)}
 								aria-label="{dayLabel(cell.date)} {weekdayOf(cell.date)}요일{cell.spend > 0
 									? `, 지출 ${num(cell.spend)}원`
 									: ''}{cell.income > 0 ? `, 입금 ${num(cell.income)}원` : ''}{cell.save > 0
@@ -1408,6 +1494,7 @@ formInstallments = '1';
 							bind:value={memoInput}
 							placeholder="메모 (선택)"
 							autocomplete="off"
+							list="memo-suggest"
 							class="input min-w-0 flex-1"
 							aria-label="메모"
 						/>
@@ -1480,8 +1567,11 @@ formInstallments = '1';
 									class="m-1 space-y-2.5 rounded-xl bg-surface-2 p-3"
 								>
 									<input type="hidden" name="id" value={e.id} />
-									<input type="hidden" name="date" value={data.selectedDate} />
 									<input type="hidden" name="kind" value={editBuf.kind} />
+									<label class="flex items-center gap-2 text-[12px] text-mute">
+										<span class="shrink-0 font-semibold">날짜</span>
+										<input type="date" name="date" bind:value={editBuf.date} required class="input !py-1.5 text-[13px]" />
+									</label>
 									{@render kindTabs(editBuf.kind, setEditKind, true, false)}
 									<label class="flex items-baseline gap-1.5">
 										<span class="sr-only">금액</span>
@@ -1578,6 +1668,8 @@ formInstallments = '1';
 									<input
 										name="memo"
 										bind:value={editBuf.memo}
+										list="memo-suggest"
+										autocomplete="off"
 										class="input"
 										placeholder="메모"
 										aria-label="메모"
